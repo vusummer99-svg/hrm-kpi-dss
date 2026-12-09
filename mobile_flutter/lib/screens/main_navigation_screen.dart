@@ -1,7 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../models/nhan_vien.dart';
+import '../services/api_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/profile_detail_sheet.dart';
 import 'home_screen.dart';
 import 'evaluation_screen.dart';
 import 'result_screen.dart';
@@ -11,6 +13,8 @@ import 'employee_directory_screen.dart';
 import 'iot_attendance_screen.dart';
 import 'ai_hub_screen.dart';
 import 'ai_chat_screen.dart';
+import 'department_risk_screen.dart';
+import 'account_management_screen.dart';
 
 class MainNavigationScreen extends StatefulWidget {
   final NhanVien user;
@@ -33,11 +37,14 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
   @override
   void initState() {
     super.initState();
-    // Nếu user có idVaiTro == 1 hoặc username là 'bgd'/'admin', mở mặc định chế độ Ban Giám Đốc
+    // Nếu user có idVaiTro == 1 (ADMIN) / 2 (GIAM_DOC) hoặc username là 'bgd'/'giamdoc'/'admin', mở chế độ Ban Giám Đốc
+    final uname = widget.user.tenDangNhap.toLowerCase();
     _isExecutiveMode =
         widget.user.idVaiTro == 1 ||
-        widget.user.tenDangNhap.toLowerCase() == 'bgd' ||
-        widget.user.tenDangNhap.toLowerCase() == 'admin';
+        widget.user.idVaiTro == 2 ||
+        uname == 'bgd' ||
+        uname == 'giamdoc' ||
+        uname == 'admin';
   }
 
   void _navigateToTab(int index) {
@@ -54,8 +61,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       SnackBar(
         content: Text(
           _isExecutiveMode
-              ? 'Đã chuyển sang Ban Giám Đốc'
-              : 'Đã chuyển sang Nhân Viên',
+              ? (_isAdminAccount
+                  ? 'Đã chuyển sang giao diện quản trị'
+                  : 'Đã chuyển sang giao diện Ban Giám đốc')
+              : (_isAdminAccount
+                  ? 'Đang xem thử giao diện nhân viên (chỉ đọc)'
+                  : 'Đã chuyển sang giao diện nhân viên'),
         ),
         backgroundColor: _isExecutiveMode
             ? AppTheme.primaryDark
@@ -79,8 +90,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             child: const Text('Hủy'),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               Navigator.pop(ctx);
+              await ApiService().logout();
               widget.onLogout();
             },
             style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
@@ -91,28 +103,103 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
     );
   }
 
+  bool get _isAdminAccount {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return widget.user.idVaiTro == 1 || uname == 'admin';
+  }
+
+  bool get _isGiamDocAccount {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return !_isAdminAccount &&
+        (widget.user.idVaiTro == 2 || uname == 'giamdoc' || uname == 'bgd');
+  }
+
+  bool get _isTruongPhongAccount {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return !_isAdminAccount &&
+        !_isGiamDocAccount &&
+        (widget.user.idVaiTro == 3 || uname == 'truongphong');
+  }
+
+  bool get _isBodActive => _isGiamDocAccount && _isExecutiveMode;
+
+  bool get _isAdminActive => _isAdminAccount && _isExecutiveMode;
+
+  bool get _isAdminReadOnlyPreview => _isAdminAccount && !_isExecutiveMode;
+
+  String get _drawerRoleTitle {
+    if (_isAdminAccount) return 'Quản trị & Nhân sự';
+    if (_isGiamDocAccount) return 'Ban Giám đốc';
+    if (_isTruongPhongAccount) return 'Trưởng phòng';
+    return 'Nhân viên';
+  }
+
+  Future<void> _openMyProfileFromDrawer() async {
+    final api = ApiService();
+    final id = widget.user.idNhanVien;
+    final isSynthetic = id == 999 || id == 888;
+    final results = await Future.wait<dynamic>([
+      isSynthetic ? Future<NhanVien?>.value(null) : api.getEmployeeById(id),
+      api.getIotKpiSync(id),
+    ]);
+    if (!mounted) return;
+    final profile = (results[0] as NhanVien?) ?? widget.user;
+    final iot = results[1] is Map
+        ? Map<String, dynamic>.from(results[1] as Map)
+        : <String, dynamic>{};
+    showEmployeeProfileDetailSheet(
+      context,
+      profile,
+      roleTitle: _drawerRoleTitle,
+      iotSync: iot.isNotEmpty ? iot : null,
+      onEditContact: isSynthetic
+          ? null
+          : () => showEditContactDialog(
+                context,
+                profile,
+                roleTitle: _drawerRoleTitle,
+                onSaved: () {},
+              ),
+    );
+  }
+
+  bool get _canSwitchRole => _isAdminAccount || _isGiamDocAccount;
+
   String get _appBarTitle {
-    if (_isExecutiveMode) {
+    if (_isAdminActive) {
       switch (_currentIndex) {
         case 0:
-          return 'BOD • Điều Hành Nhân Tài';
+          return 'Quản trị';
         case 1:
-          return 'BOD • Hồ Sơ Cá Nhân';
+          return 'Hồ sơ NS';
         case 2:
-          return 'BOD • Báo Cáo DSS';
+          return 'Tài khoản';
         case 3:
           return 'Cài đặt';
         default:
-          return 'BOD Dashboard';
+          return 'Quản trị';
+      }
+    } else if (_isBodActive) {
+      switch (_currentIndex) {
+        case 0:
+          return 'Tổng quan';
+        case 1:
+          return 'Duyệt KPI';
+        case 2:
+          return 'Kết quả';
+        case 3:
+          return 'Cài đặt';
+        default:
+          return 'Tổng quan';
       }
     } else {
       switch (_currentIndex) {
         case 0:
-          return 'HRM KPI DSS';
+          return _isAdminReadOnlyPreview ? 'Xem thử (Chỉ đọc)' : 'HRM KPI DSS';
         case 1:
-          return 'Tự đánh giá';
+          return 'Đánh giá';
         case 2:
-          return 'Báo cáo DSS';
+          return 'Kết quả';
         case 3:
           return 'Cài đặt';
         default:
@@ -123,11 +210,10 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // Danh sách màn hình theo vai trò
-    final employeeScreens = [
-      HomeScreen(user: widget.user, onNavigateTab: _navigateToTab),
-      EvaluationScreen(user: widget.user, onNavigateTab: _navigateToTab),
-      ResultScreen(user: widget.user),
+    final adminScreens = [
+      ExecutiveScreen(currentUser: widget.user),
+      EmployeeDirectoryScreen(currentUser: widget.user),
+      AccountManagementScreen(currentUser: widget.user),
       SettingsScreen(
         user: widget.user,
         isExecutive: false,
@@ -136,9 +222,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ),
     ];
 
-    final executiveScreens = [
+    final bodScreens = [
       ExecutiveScreen(currentUser: widget.user),
-      HomeScreen(user: widget.user, onNavigateTab: _navigateToTab),
+      EvaluationScreen(user: widget.user, onNavigateTab: _navigateToTab),
       ResultScreen(user: widget.user),
       SettingsScreen(
         user: widget.user,
@@ -148,12 +234,37 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
       ),
     ];
 
-    final currentScreens = _isExecutiveMode
-        ? executiveScreens
-        : employeeScreens;
+    final employeeScreens = [
+      HomeScreen(
+        user: widget.user,
+        onNavigateTab: _navigateToTab,
+        isReadOnlyPreview: _isAdminReadOnlyPreview,
+      ),
+      EvaluationScreen(
+        user: widget.user,
+        onNavigateTab: _navigateToTab,
+        isReadOnlyPreview: _isAdminReadOnlyPreview,
+      ),
+      ResultScreen(
+        user: widget.user,
+        isReadOnlyPreview: _isAdminReadOnlyPreview,
+      ),
+      SettingsScreen(
+        user: widget.user,
+        isExecutive: false,
+        showAppBar: false,
+        onLogout: widget.onLogout,
+      ),
+    ];
+
+    final currentScreens = _isAdminActive
+        ? adminScreens
+        : (_isBodActive ? bodScreens : employeeScreens);
+    final safeIndex = _currentIndex.clamp(0, currentScreens.length - 1);
 
     return Scaffold(
       appBar: AppBar(
+        titleSpacing: 0,
         title: Row(
           children: [
             Container(
@@ -209,7 +320,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: 'Trạm IoT Chấm Công',
+            tooltip: 'Máy chấm công',
             icon: const Icon(
               Icons.fingerprint_rounded,
               color: AppTheme.secondary,
@@ -224,9 +335,9 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               );
             },
           ),
-          if (_isExecutiveMode)
+          if (_isBodActive)
             IconButton(
-              tooltip: 'Trung Tâm 4 Mô Hình AI (BOD)',
+              tooltip: 'Phân tích AI',
               icon: const Icon(Icons.smart_toy_rounded, color: Colors.purple),
               onPressed: () {
                 Navigator.push(
@@ -238,9 +349,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
               },
             ),
           IconButton(
-            tooltip: _isExecutiveMode
-                ? 'Trợ Lý AI Điều Hành BOD (4 Mô Hình AI)'
-                : 'Trợ Lý AI Học Tập & Kỹ Năng',
+            tooltip: 'Trợ lý AI',
             icon: const Icon(Icons.chat_bubble_rounded, color: Colors.purple),
             onPressed: () {
               Navigator.push(
@@ -248,31 +357,12 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 MaterialPageRoute(
                   builder: (context) => AiChatScreen(
                     currentUser: widget.user,
-                    isExecutive: _isExecutiveMode,
+                    isExecutive: _isBodActive,
                   ),
                 ),
               );
             },
           ),
-          // Nút chuyển đổi vai trò nhanh (Chỉ hiển thị cho tài khoản Lãnh Đạo / Admin để demo)
-          if (widget.user.idVaiTro == 1 ||
-              widget.user.idVaiTro == 2 ||
-              widget.user.tenDangNhap.toLowerCase() == 'admin' ||
-              widget.user.tenDangNhap.toLowerCase() == 'bgd')
-            IconButton(
-              tooltip: _isExecutiveMode
-                  ? 'Đang ở Chế độ Ban Giám Đốc (Bấm để xem thử góc nhìn Nhân viên)'
-                  : 'Đang ở góc nhìn Nhân Viên (Bấm để quay về Ban Giám Đốc)',
-              icon: Icon(
-                _isExecutiveMode
-                    ? Icons.admin_panel_settings
-                    : Icons.switch_account_outlined,
-                color: _isExecutiveMode
-                    ? Colors.amber.shade700
-                    : AppTheme.primary,
-              ),
-              onPressed: _toggleRoleMode,
-            ),
           IconButton(
             tooltip: 'Đăng xuất',
             icon: const Icon(
@@ -332,20 +422,40 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 ),
               ),
               accountEmail: Text(
-                '${widget.user.tenDangNhap} • ${_isExecutiveMode ? "Ban Giám Đốc" : (widget.user.idVaiTro == 3 ? "Trưởng Phòng" : "Nhân Viên")}',
+                '${widget.user.tenDangNhap} • $_drawerRoleTitle',
                 style: const TextStyle(fontSize: 13, color: Colors.white70),
               ),
             ),
-            // Trạm IoT Chấm Công Ảo
+            // Hồ sơ cá nhân (chỉ thông tin của chính người đang đăng nhập — không phải danh sách toàn công ty)
+            ListTile(
+              leading: const Icon(
+                Icons.badge_outlined,
+                color: AppTheme.primary,
+              ),
+              title: const Text('Hồ sơ cá nhân'),
+              subtitle: Text(
+                (widget.user.idNhanVien == 999 || widget.user.idNhanVien == 888)
+                    ? 'Xem thông tin tài khoản hệ thống'
+                    : 'Xem chi tiết & sửa thông tin liên hệ',
+                style: const TextStyle(fontSize: 11),
+              ),
+              onTap: () {
+                Navigator.pop(context);
+                _openMyProfileFromDrawer();
+              },
+            ),
+            // Máy chấm công
             ListTile(
               leading: const Icon(
                 Icons.fingerprint_rounded,
                 color: AppTheme.secondary,
               ),
-              title: const Text('⏱️ Trạm IoT Wokwi'),
-              subtitle: const Text(
-                'ESP32 Wokwi • Khóa điểm KPI',
-                style: TextStyle(fontSize: 11),
+              title: const Text('Máy chấm công'),
+              subtitle: Text(
+                _isTruongPhongAccount
+                    ? 'Chấm công cá nhân & phòng ban'
+                    : 'Chấm công cá nhân & chuyên cần',
+                style: const TextStyle(fontSize: 11),
               ),
               onTap: () {
                 Navigator.pop(context);
@@ -358,17 +468,21 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                 );
               },
             ),
-            // Nếu là Ban Giám Đốc: hiển thị thêm công cụ điều hành và danh sách nhân sự
-            if (_isExecutiveMode) ...[
+            // Danh sách nhân sự (ADMIN: nhập/xuất PDF; GIAM_DOC: chỉ xem & xuất PDF; TRUONG_PHONG: phòng ban)
+            if (_isAdminActive || _isBodActive || _isTruongPhongAccount)
               ListTile(
                 leading: const Icon(
                   Icons.groups_rounded,
                   color: AppTheme.primary,
                 ),
-                title: const Text('👥 Nhân sự'),
-                subtitle: const Text(
-                  'Quản lý hồ sơ nhân viên',
-                  style: TextStyle(fontSize: 11),
+                title: Text(_isTruongPhongAccount ? 'Nhân sự phòng ban' : 'Nhân sự'),
+                subtitle: Text(
+                  _isAdminAccount
+                      ? 'Hồ sơ & nhập/xuất PDF'
+                      : (_isTruongPhongAccount
+                          ? 'Danh sách nhân sự thuộc phòng mình'
+                          : 'Chỉ xem & xuất PDF toàn công ty'),
+                  style: const TextStyle(fontSize: 11),
                 ),
                 onTap: () {
                   Navigator.pop(context);
@@ -381,14 +495,61 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   );
                 },
               ),
+            if (_isAdminActive)
+              ListTile(
+                leading: const Icon(
+                  Icons.manage_accounts_rounded,
+                  color: AppTheme.secondary,
+                ),
+                title: const Text('Quản lý Tài khoản'),
+                subtitle: const Text(
+                  'Cấp TK, đổi vai trò, khóa & reset MK',
+                  style: TextStyle(fontSize: 11),
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) =>
+                          AccountManagementScreen(currentUser: widget.user),
+                    ),
+                  );
+                },
+              ),
+            // Cảnh báo nghỉ việc phạm vi phòng ban cho Trưởng phòng (không có Model 3/4)
+            if (_isTruongPhongAccount)
+              ListTile(
+                leading: const Icon(
+                  Icons.warning_amber_rounded,
+                  color: AppTheme.warning,
+                ),
+                title: const Text('Cảnh báo phòng ban'),
+                subtitle: const Text(
+                  'Dự báo nguy cơ nghỉ việc đội ngũ',
+                  style: TextStyle(fontSize: 11),
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) =>
+                          DepartmentRiskScreen(currentUser: widget.user),
+                    ),
+                  );
+                },
+              ),
+            // 4 mô hình AI toàn công ty (CHỈ GIAM_DOC)
+            if (_isBodActive)
               ListTile(
                 leading: const Icon(
                   Icons.smart_toy_rounded,
                   color: Colors.purple,
                 ),
-                title: const Text('🤖 Trung tâm AI'),
+                title: const Text('Phân tích AI'),
                 subtitle: const Text(
-                  'Turnover, KNN, Isolation, NLP',
+                  'Nghỉ việc, đào tạo, thiên vị, NLP',
                   style: TextStyle(fontSize: 11),
                 ),
                 onTap: () {
@@ -402,22 +563,17 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   );
                 },
               ),
-            ],
             // Trợ lý AI
             ListTile(
               leading: const Icon(
                 Icons.chat_bubble_rounded,
                 color: Colors.purple,
               ),
-              title: Text(
-                _isExecutiveMode
-                    ? '💬 Trợ Lý AI Điều Hành BOD'
-                    : '💬 Trợ Lý AI Học Tập & KPI',
-              ),
+              title: const Text('Trợ lý AI'),
               subtitle: Text(
-                _isExecutiveMode
-                    ? 'Điều hành nhân sự, rủi ro nghỉ việc & thiên vị'
-                    : 'Tư vấn lộ trình kỹ năng & quy chế chấm công',
+                _isBodActive
+                    ? 'Hỏi đáp điều hành, KPI & rủi ro'
+                    : 'Hỏi đáp KPI, kỹ năng & chấm công',
                 style: const TextStyle(fontSize: 11),
               ),
               onTap: () {
@@ -427,16 +583,52 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
                   MaterialPageRoute(
                     builder: (context) => AiChatScreen(
                       currentUser: widget.user,
-                      isExecutive: _isExecutiveMode,
+                      isExecutive: _isBodActive,
                     ),
                   ),
                 );
               },
             ),
+            if (_canSwitchRole) ...[
+              const Divider(),
+              ListTile(
+                leading: Icon(
+                  _isExecutiveMode
+                      ? Icons.person_outline_rounded
+                      : Icons.admin_panel_settings_rounded,
+                  color: _isExecutiveMode
+                      ? AppTheme.primary
+                      : Colors.amber.shade800,
+                ),
+                title: Text(
+                  _isExecutiveMode
+                      ? (_isAdminAccount
+                          ? 'Xem thử giao diện nhân viên'
+                          : 'Về giao diện nhân viên')
+                      : (_isAdminAccount
+                          ? 'Về giao diện quản trị'
+                          : 'Về giao diện Ban Giám đốc'),
+                ),
+                subtitle: Text(
+                  _isExecutiveMode
+                      ? (_isAdminAccount
+                          ? 'Chế độ chỉ đọc (không nộp/duyệt KPI)'
+                          : 'Xem giao diện cá nhân & tự đánh giá')
+                      : (_isAdminAccount
+                          ? 'Quay lại bảng quản trị kỹ thuật'
+                          : 'Quay lại bảng điều hành BOD'),
+                  style: const TextStyle(fontSize: 11),
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  _toggleRoleMode();
+                },
+              ),
+            ],
             const Divider(),
             ListTile(
               leading: const Icon(Icons.logout_rounded, color: AppTheme.danger),
-              title: const Text('Đăng Xuất'),
+              title: const Text('Đăng xuất'),
               onTap: () {
                 Navigator.pop(context);
                 _confirmLogout();
@@ -445,91 +637,124 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
           ],
         ),
       ),
-      body: currentScreens[_currentIndex],
+      body: currentScreens[safeIndex],
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _currentIndex,
+        selectedIndex: safeIndex,
         onDestinationSelected: _navigateToTab,
         backgroundColor: Colors.white,
         elevation: 3,
-        indicatorColor: _isExecutiveMode
+        indicatorColor: _isBodActive
             ? Colors.amber.withValues(alpha: 0.2)
             : AppTheme.primary.withValues(alpha: 0.15),
-        destinations: _isExecutiveMode
+        destinations: _isAdminActive
             ? const [
                 NavigationDestination(
-                  icon: Icon(Icons.dashboard_outlined),
+                  icon: Icon(Icons.admin_panel_settings_outlined),
                   selectedIcon: Icon(
-                    Icons.dashboard_rounded,
-                    color: AppTheme.primaryDark,
+                    Icons.admin_panel_settings_rounded,
+                    color: AppTheme.primary,
                   ),
-                  label: 'Điều Hành BOD',
+                  label: 'Quản trị',
                 ),
                 NavigationDestination(
-                  icon: Icon(Icons.badge_outlined),
+                  icon: Icon(Icons.groups_outlined),
                   selectedIcon: Icon(
-                    Icons.badge_rounded,
-                    color: AppTheme.primaryDark,
+                    Icons.groups_rounded,
+                    color: AppTheme.primary,
                   ),
-                  label: 'Cá Nhân',
+                  label: 'Hồ sơ NS',
                 ),
                 NavigationDestination(
-                  icon: Icon(Icons.analytics_outlined),
+                  icon: Icon(Icons.manage_accounts_outlined),
                   selectedIcon: Icon(
-                    Icons.analytics_rounded,
-                    color: AppTheme.primaryDark,
+                    Icons.manage_accounts_rounded,
+                    color: AppTheme.primary,
                   ),
-                  label: 'Báo Cáo DSS',
+                  label: 'Tài khoản',
                 ),
                 NavigationDestination(
                   icon: Icon(Icons.settings_outlined),
                   selectedIcon: Icon(
                     Icons.settings_rounded,
-                    color: AppTheme.primaryDark,
+                    color: AppTheme.primary,
                   ),
-                  label: 'Cài Đặt',
+                  label: 'Cài đặt',
                 ),
               ]
-            : const [
-                NavigationDestination(
-                  icon: Icon(Icons.home_outlined),
-                  selectedIcon: Icon(
-                    Icons.home_rounded,
-                    color: AppTheme.primary,
-                  ),
-                  label: 'Trang chủ',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.rate_review_outlined),
-                  selectedIcon: Icon(
-                    Icons.rate_review_rounded,
-                    color: AppTheme.primary,
-                  ),
-                  label: 'Tự Đánh Giá',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.analytics_outlined),
-                  selectedIcon: Icon(
-                    Icons.analytics_rounded,
-                    color: AppTheme.primary,
-                  ),
-                  label: 'Báo Cáo DSS',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.settings_outlined),
-                  selectedIcon: Icon(
-                    Icons.settings_rounded,
-                    color: AppTheme.primary,
-                  ),
-                  label: 'Cài Đặt',
-                ),
-              ],
+            : (_isBodActive
+                ? const [
+                    NavigationDestination(
+                      icon: Icon(Icons.dashboard_outlined),
+                      selectedIcon: Icon(
+                        Icons.dashboard_rounded,
+                        color: AppTheme.primaryDark,
+                      ),
+                      label: 'Tổng quan',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.fact_check_outlined),
+                      selectedIcon: Icon(
+                        Icons.fact_check_rounded,
+                        color: AppTheme.primaryDark,
+                      ),
+                      label: 'Duyệt KPI',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.analytics_outlined),
+                      selectedIcon: Icon(
+                        Icons.analytics_rounded,
+                        color: AppTheme.primaryDark,
+                      ),
+                      label: 'Kết quả',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      selectedIcon: Icon(
+                        Icons.settings_rounded,
+                        color: AppTheme.primaryDark,
+                      ),
+                      label: 'Cài đặt',
+                    ),
+                  ]
+                : const [
+                    NavigationDestination(
+                      icon: Icon(Icons.home_outlined),
+                      selectedIcon: Icon(
+                        Icons.home_rounded,
+                        color: AppTheme.primary,
+                      ),
+                      label: 'Trang chủ',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.rate_review_outlined),
+                      selectedIcon: Icon(
+                        Icons.rate_review_rounded,
+                        color: AppTheme.primary,
+                      ),
+                      label: 'Đánh giá',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.analytics_outlined),
+                      selectedIcon: Icon(
+                        Icons.analytics_rounded,
+                        color: AppTheme.primary,
+                      ),
+                      label: 'Kết quả',
+                    ),
+                    NavigationDestination(
+                      icon: Icon(Icons.settings_outlined),
+                      selectedIcon: Icon(
+                        Icons.settings_rounded,
+                        color: AppTheme.primary,
+                      ),
+                      label: 'Cài đặt',
+                    ),
+                  ]),
       ),
       floatingActionButton: FloatingActionButton(
         heroTag: 'ai_chat_fab',
         backgroundColor: Colors.purple.shade700,
-        tooltip: _isExecutiveMode
-            ? 'Hỏi Trợ Lý AI Điều Hành BOD (4 Mô Hình AI)'
-            : 'Hỏi Trợ Lý AI Học Tập & Kỹ Năng',
+        tooltip: 'Trợ lý AI',
         child: const Text('🤖', style: TextStyle(fontSize: 24)),
         onPressed: () {
           Navigator.push(
@@ -537,7 +762,7 @@ class _MainNavigationScreenState extends State<MainNavigationScreen> {
             MaterialPageRoute(
               builder: (context) => AiChatScreen(
                 currentUser: widget.user,
-                isExecutive: _isExecutiveMode,
+                isExecutive: _isBodActive,
               ),
             ),
           );

@@ -1,5 +1,6 @@
 package com.hrm.kpi_dss.entity;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.persistence.*;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -19,6 +20,7 @@ public class NhanVien {
     @Column(name = "ten_dang_nhap", nullable = false, unique = true, length = 50)
     private String tenDangNhap;
 
+    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     @Column(name = "mat_khau", nullable = false)
     private String matKhau;
 

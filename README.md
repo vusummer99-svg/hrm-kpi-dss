@@ -70,10 +70,10 @@ Dự án **HRM KPI DSS** giải quyết đồng bộ 4 bài toán trong quản t
 |           DATABASE RELATIONAL             |                   |      AI MICROSERVICE (Python)     |
 |     Microsoft SQL Server (Port 1433)      |                   |         FastAPI (Port 8000)       |
 |                                           |                   |                                   |
-|  - Database: HRM_KPI_DSS                  |                   |  1. Random Forest (Nghỉ việc)     |
-|  - 14 Bảng dữ liệu quan hệ chuẩn 3NF      |                   |  2. KNN (Gợi ý đào tạo)           |
-|  - 50+ hồ sơ nhân sự mẫu + dữ liệu AI     |                   |  3. Isolation Forest (Thiên vị)   |
-|                                           |                   |  4. NLP Sentiment & Chatbot       |
+|  - Database: HRM_KPI_DSS                  |                   |  1. Random Forest (.pkl -> /predict)|
+|  - 13 Bảng JPA Entity chuẩn 3NF           |                   |  2. KNN (NearestNeighbors -> /rec)  |
+|  - 50+ hồ sơ nhân sự mẫu + dữ liệu AI     |                   |  3. Isolation Forest (Bất thường)   |
+|  - Log IoT ESP32 lưu RAM (IotController) |                   |  4. NLP Từ điển VN & Keyword Router |
 +-------------------------------------------+                   +-----------------------------------+
 ```
 
@@ -81,14 +81,14 @@ Dự án **HRM KPI DSS** giải quyết đồng bộ 4 bài toán trong quản t
 
 ## 🗄️ 4. Cơ sở Dữ liệu Quan hệ (`HRM_KPI_DSS`)
 
-Cơ sở dữ liệu Microsoft SQL Server (`HRM_KPI_DSS`) được ánh xạ từ các JPA Entity trong [kpi-dss/src/main/java/com/hrm/kpi_dss/entity](kpi-dss/src/main/java/com/hrm/kpi_dss/entity) gồm các bảng nghiệp vụ:
+Cơ sở dữ liệu Microsoft SQL Server (`HRM_KPI_DSS`) được ánh xạ từ **13 JPA Entity** trong [kpi-dss/src/main/java/com/hrm/kpi_dss/entity](kpi-dss/src/main/java/com/hrm/kpi_dss/entity) *(dữ liệu chấm công IoT được lưu tạm realtime trên RAM của `IotController`, không tạo bảng SQL riêng)*:
 
-| Nhóm | Bảng dữ liệu chính | Chức năng |
+| Nhóm | Bảng dữ liệu chính (`13 Entities`) | Chức năng |
 | :--- | :--- | :--- |
-| **Tổ chức & Nhân sự** | `phong_ban`, `chuc_vu`, `vai_tro`, `nhan_vien` | Cơ cấu tổ chức, phân quyền 4 vai trò và hồ sơ 50+ nhân sự (nhân trắc, thâm niên, khoảng cách đi làm). |
+| **Tổ chức & Nhân sự** | `phong_ban`, `chuc_vu`, `vai_tro`, `nhan_vien` | Cơ cấu tổ chức, phân quyền (`ADMIN`/`MANAGER`/`EMPLOYEE` trên DB) và hồ sơ 50+ nhân sự. |
 | **KPI & Năng lực ASK** | `khung_nang_luc`, `nhom_tieu_chi`, `tieu_chi_kpi`, `ky_danh_gia`, `phieu_danh_gia`, `chi_tiet_danh_gia` | Bộ tiêu chí KPI (60%), khung năng lực ASK (`Knowledge`, `Skill`, `Attitude` - 40%), kỳ và chi tiết phiếu đánh giá. |
-| **DSS & AI Analytics** | `quy_tac_dss`, `ket_qua_dss`, `du_bao_nghi_viec_ai` | Quy tắc trọng số, xếp loại 9-Box, khuyến nghị quyết sách DSS và lịch sử dự báo rủi ro nghỉ việc (`LOW`/`MEDIUM`/`HIGH`). |
-| **IoT Chấm công** | Dữ liệu nhật ký quẹt thẻ & cảm biến | Đồng bộ trạng thái đúng giờ/trễ từ ESP32 Wokwi về `IotController` (`/api/iot/logs`, `/api/iot/kpi-sync`). |
+| **DSS & AI Analytics** | `quy_tac_dss`, `ket_qua_dss`, `du_bao_nghi_viec_ai` | Kết quả Ma trận 9-Box, khuyến nghị quyết sách DSS (`quy_tac_dss` dự phòng mở rộng động) và lịch sử dự báo rủi ro nghỉ việc (`LOW`/`MEDIUM`/`HIGH`). |
+| **IoT Chấm công (RAM)** | In-Memory (`CopyOnWriteArrayList`, `ConcurrentHashMap`) | Lưu tạm realtime log quẹt thẻ & cảm biến DHT22 trên RAM trong `IotController` (`/api/iot/logs`, `/api/iot/kpi-sync`). |
 
 Script dữ liệu mẫu:
 - [kpi-dss/insert_50_nhan_vien.sql](kpi-dss/insert_50_nhan_vien.sql) — Nạp 50 hồ sơ nhân sự mẫu (`nv01` $\rightarrow$ `nv50`)
@@ -101,17 +101,19 @@ Script dữ liệu mẫu:
 ### 1. Động cơ DSS & Quy trình Đánh giá Enterprise
 - **Công thức tổng hợp:**
   $$\text{Score}_{\text{DSS}} = 0.6 \times \text{KPI} + 0.4 \times \text{ASK}$$
+  *(Trọng số 60/40 và ngưỡng phân loại 9-Box hiện thiết lập trực tiếp trong `DssService.java`; bảng `quy_tac_dss` đã thiết kế sẵn phục vụ mở rộng cấu hình động).*
 - **Quy trình 4 bước khép kín:**
   1. **Giám đốc** tạo kỳ đánh giá và phát hành phiếu hàng loạt.
   2. **Nhân viên** tự chấm KPI & ASK trên Web hoặc Mobile Flutter (điểm chuyên cần IoT được khóa tự động).
   3. **Trưởng phòng** thẩm định ở chế độ **Đánh giá độc lập (Blind Evaluation)** (ẩn điểm tự chấm của nhân viên để tránh thiên kiến), nhập nhận xét và duyệt hoặc trả lại.
   4. **DSS Engine** tự động tính điểm tổng hợp, xếp vị trí **Ma trận 9-Box** và đưa ra khuyến nghị quyết sách.
 
-### 2. Bộ 4 Mô hình AI & Chatbot Trợ lý (`ai-service`)
-1. **Dự báo nguy cơ nghỉ việc (Random Forest):** Huấn luyện bằng [ai-service/train_model.py](ai-service/train_model.py) với 9 đặc trưng nhân trắc & thâm niên theo chuẩn IBM HR Analytics, đi kèm lời giải thích nguyên nhân rủi ro (Explainable AI).
-2. **Gợi ý đào tạo cá nhân hóa (KNN):** Tính khoảng trống năng lực (Competency Gap) giữa điểm hiện tại và điểm chuẩn ASK để gợi ý khóa học phù hợp kèm % độ khớp.
-3. **Phát hiện bất thường & thiên vị (Isolation Forest):** Đối soát giữa KPI thực tế và điểm ASK quản lý chấm để cắm cờ đỏ (*Over-rated* / *Under-rated*).
-4. **Phân tích cảm xúc 360° (NLP) & AI Chat:** Phân loại sắc thái nhận xét (*Tích cực / Tiêu cực / Trung tính*), kiểm tra trực tiếp theo văn bản nhập vào và hỏi đáp trợ lý AI trên cả Web và Flutter.
+### 2. Bộ 4 Mô hình AI & Chatbot Trợ lý (`ai-service` + `AiService`)
+Backend Spring Boot (`AiService.java`) gọi HTTP REST sang Python FastAPI (`localhost:8000`) kèm cơ chế **tự động fallback an toàn về Java** nếu dịch vụ AI tắt:
+1. **Dự báo nguy cơ nghỉ việc (Random Forest):** Dùng mô hình huấn luyện sẵn [attrition_model.pkl](ai-service/model/attrition_model.pkl) (`train_model.py`, 3.000 mẫu giả lập chuẩn IBM HR Analytics) gọi qua `/predict`, kèm lời giải thích rule-based (Explainable AI).
+2. **Gợi ý đào tạo cá nhân hóa (KNN):** Dùng `sklearn.neighbors.NearestNeighbors` (`metric='euclidean'`) fit trực tiếp trên 7 vector khóa học (`TRAINING_CATALOG`) qua `/recommend-training` dựa trên khoảng trống ASK (Competency Gap).
+3. **Phát hiện bất thường & thiên vị (Isolation Forest):** Dùng `sklearn.ensemble.IsolationForest(contamination=0.2)` kết hợp luật ngưỡng chênh lệch qua `/detect-anomalies` để cắm cờ *Over-rated* / *Under-rated*.
+4. **Phân tích cảm xúc 360° (NLP) & Chatbot Router:** Phân tích sắc thái tiếng Việt dựa trên bộ từ điển từ khóa cảm xúc + regex (`POSITIVE_KEYWORDS`/`NEGATIVE_KEYWORDS`, không dùng LLM ngoài) qua `/analyze-sentiment`, `/batch-sentiment-report`, cùng bộ định tuyến câu hỏi theo ý định tại `/api/ai/chat`.
 
 ### 3. Trạm IoT Chấm công ESP32 (`wokwi/`)
 - Tích hợp ngay trên Web tab **`⏱️ Trạm IoT Wokwi`** với 2 chế độ: **Mô phỏng nhanh trên Web** và **Nhúng mạch Wokwi trực tiếp** (`wokwi.com` qua `iframe`).
@@ -130,7 +132,7 @@ Script dữ liệu mẫu:
 | Vai trò | Quyền hạn chính |
 | :--- | :--- |
 | **👑 Quản trị viên (`ADMIN`)** | Toàn quyền hệ thống, **đặc quyền Nhập hồ sơ PDF**, vận hành IoT Wokwi, xem điều hành & 4 AI. |
-| **👔 Ban Giám đốc (`GIAM_DOC` / `bgd`)** | Dashboard Executive, Ma trận 9-Box, phê duyệt quyết sách DSS, 4 mô hình AI, tạo kỳ & phát hành phiếu, xuất PDF. |
+| **👔 Ban Giám đốc (`GIAM_DOC`: `giamdoc` / `bgd`)** | Dashboard Executive, Ma trận 9-Box, phê duyệt quyết sách DSS, 4 mô hình AI, tạo kỳ & phát hành phiếu, xuất PDF. |
 | **📋 Trưởng phòng (`TRUONG_PHONG`)** | Duyệt phiếu nhân viên (Blind Evaluation), xem cảnh báo thiên vị, Ma trận 9-Box và xuất PDF. |
 | **👤 Nhân viên (`NHAN_VIEN`)** | Ẩn toàn bộ tab/thống kê nhạy cảm của lãnh đạo; chấm công IoT, tự chấm KPI/ASK, xem gợi ý khóa học KNN, xuất phiếu PDF cá nhân. |
 
@@ -151,6 +153,11 @@ Script dữ liệu mẫu:
 | **KPI & ASK** | `GET` / `POST` | `/api/kpi/ky-danh-gia` | Lấy danh sách / tạo mới kỳ đánh giá |
 | | `GET` | `/api/kpi/tieu-chi` | Danh mục tiêu chí KPI |
 | | `GET` | `/api/kpi/khung-nang-luc/{idChucVu}` | Khung năng lực ASK theo chức vụ |
+| | `GET` | `/api/kpi/phieu-danh-gia/nhan-vien/{idNhanVien}` | Lấy danh sách phiếu đánh giá của nhân viên |
+| | `GET` | `/api/kpi/phieu-danh-gia/quan-ly/{idNguoiDanhGia}` | Lấy danh sách phiếu cần quản lý thẩm định |
+| | `GET` | `/api/kpi/phieu-danh-gia/tat-ca` | Lấy toàn bộ phiếu đánh giá trong hệ thống |
+| | `GET` | `/api/kpi/phieu-danh-gia/{idPhieuDanhGia}` | Chi tiết tiêu chí & điểm của 1 phiếu đánh giá |
+| | `POST` | `/api/kpi/phieu-danh-gia/khoi-tao` | Khởi tạo 1 phiếu đánh giá đơn lẻ |
 | | `POST` | `/api/kpi/phat-hanh-phieu-hang-loat` | Giám đốc phát hành phiếu hàng loạt |
 | | `POST` | `/api/kpi/phieu-danh-gia/{idPhieu}/nhan-vien-nop` | Nhân viên nộp phiếu tự đánh giá |
 | | `POST` | `/api/kpi/phieu-danh-gia/{idPhieu}/quan-ly-duyet` | Trưởng phòng chấm lại & duyệt phiếu |
@@ -158,14 +165,17 @@ Script dữ liệu mẫu:
 | | `GET` | `/api/dss/nhan-vien/{idNhanVien}` | Lịch sử & kết quả DSS cá nhân |
 | | `POST` | `/api/dss/tinh-toan/{idPhieuDanhGia}` | Kích hoạt tính điểm DSS & 9-Box |
 | **AI Service** | `GET` | `/api/ai/du-bao/danh-sach` | Danh sách cảnh báo nghỉ việc AI |
+| | `GET` | `/api/ai/du-bao/nhan-vien/{idNhanVien}` | Lấy kết quả dự báo nghỉ việc của 1 nhân viên |
+| | `POST` | `/api/ai/du-bao/kich-hoat/{idNhanVien}` | Gọi Random Forest dự báo tức thời cho 1 nhân viên |
 | | `POST` | `/api/ai/du-bao/dong-bo-toan-bo` | Quét Random Forest toàn công ty |
-| | `GET` | `/api/ai/training-recommendations/{idNhanVien}` | Gợi ý khóa học cá nhân hóa (KNN) |
-| | `GET` | `/api/ai/anomalies` | Cảnh báo bất thường & thiên vị (Isolation Forest) |
-| | `GET` / `POST` | `/api/ai/sentiment/report`, `/sentiment/analyze` | Báo cáo & phân tích cảm xúc NLP |
-| | `POST` | `/api/ai/chat` | Chatbot hỏi đáp 4 mô hình AI |
-| **IoT Wokwi** | `POST` | `/api/iot/attendance` | Nhận dữ liệu chấm công từ ESP32 Wokwi |
+| | `GET` | `/api/ai/training-recommendations/{idNhanVien}` | Gợi ý khóa học cá nhân hóa (KNN `:8000` + Fallback) |
+| | `GET` | `/api/ai/anomalies` | Cảnh báo bất thường & thiên vị (Isolation Forest `:8000` + Fallback) |
+| | `GET` / `POST` | `/api/ai/sentiment/report`, `/sentiment/analyze` | Báo cáo & phân tích cảm xúc NLP (`:8000` + Fallback) |
+| | `POST` | `/api/ai/chat` | Chatbot hỏi đáp theo ý định & RBAC |
+| **IoT Wokwi** | `POST` | `/api/iot/attendance` | Nhận dữ liệu chấm công từ ESP32 Wokwi (lưu RAM) |
 | | `POST` | `/api/iot/heartbeat` | Cập nhật trạng thái & nhiệt độ/độ ẩm phòng |
-| | `GET` | `/api/iot/logs` | Lấy nhật ký chấm công realtime |
+| | `GET` | `/api/iot/logs` | Lấy nhật ký chấm công realtime trên RAM |
+| | `GET` | `/api/iot/devices` | Danh sách thiết bị/trạm IoT đang hoạt động |
 | | `GET` | `/api/iot/kpi-sync/{idNhanVien}` | Đồng bộ điểm chuyên cần IoT sang KPI |
 | **Hệ thống** | `GET` | `/api/status` | Kiểm tra trạng thái Backend & SQL Server |
 
@@ -186,10 +196,10 @@ Script dữ liệu mẫu:
 - **Wokwi ESP32:** File [wokwi/sketch.ino](wokwi/sketch.ino) (dòng `34–35`, sửa `serverUrl` và `heartbeatUrl` sang link HTTPS Ngrok mới nhất khi demo mạch Wokwi trực tuyến).
 
 ### Tài khoản demo nhanh (Mật khẩu mặc định: `123456`)
-- **Admin:** `admin`
-- **Ban Giám đốc (BOD):** `giamdoc` (Web) / `bgd` (Mobile)
+- **Admin:** `admin` *(mật khẩu `123456` hoặc `admin`)*
+- **Ban Giám đốc (BOD):** `giamdoc` hoặc `bgd` *(dùng chung cho cả Web lẫn Mobile Flutter, mật khẩu `123456`)*
 - **Trưởng phòng:** `truongphong`
-- **Nhân viên:** `nv01`, `nv02`, `nv03`
+- **Nhân viên:** `nv01`, `nv02`, `nv03` ... `nv50` *(hệ thống ánh xạ `dbo.vai_tro`: `1=ADMIN`, `2=MANAGER -> TRUONG_PHONG`, `3=EMPLOYEE -> NHAN_VIEN`)*
 
 ---
 
@@ -210,7 +220,7 @@ Script dữ liệu mẫu:
    GO
    ```
 2. Kiểm tra thông tin đăng nhập SQL Server (`url`, `username`, `password`) trong [kpi-dss/src/main/resources/application.yml](kpi-dss/src/main/resources/application.yml).
-3. Nếu database mới hoàn toàn (chưa có bảng), tạm đổi `spring.jpa.hibernate.ddl-auto` trong `application.yml` từ `none` sang `update`, chạy Spring Boot **1 lần** để Hibernate tự tạo schema 14 bảng từ các Entity, sau đó đổi lại `none` (hoặc giữ `update`).
+3. Nếu database mới hoàn toàn (chưa có bảng), tạm đổi `spring.jpa.hibernate.ddl-auto` trong `application.yml` từ `none` sang `update`, chạy Spring Boot **1 lần** để Hibernate tự tạo schema **13 bảng JPA Entity** từ mã nguồn *(nhật ký IoT chạy trên RAM trong `IotController`)*, sau đó đổi lại `none` (hoặc giữ `update`).
 4. Chạy lần lượt 2 file SQL seed dữ liệu trên database `HRM_KPI_DSS`:
    - [kpi-dss/insert_50_nhan_vien.sql](kpi-dss/insert_50_nhan_vien.sql)
    - [kpi-dss/seed_kpi_dss_ai_data.sql](kpi-dss/seed_kpi_dss_ai_data.sql)

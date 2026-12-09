@@ -4,15 +4,21 @@ import '../models/nhan_vien.dart';
 import '../models/dss_result.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/profile_detail_sheet.dart';
+import 'employee_directory_screen.dart';
+import 'iot_attendance_screen.dart';
+import 'department_risk_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final NhanVien user;
   final Function(int targetTab) onNavigateTab;
+  final bool isReadOnlyPreview;
 
   const HomeScreen({
     super.key,
     required this.user,
     required this.onNavigateTab,
+    this.isReadOnlyPreview = false,
   });
 
   @override
@@ -21,22 +27,116 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   final ApiService _api = ApiService();
+  late NhanVien _profile;
   DssResult? _dssResult;
+  Map<String, dynamic>? _iotSync;
+  Map<String, dynamic>? _trainingRec;
+  List<NhanVien> _deptEmployees = [];
+  int? _selectedTrainingEmpId;
+  bool _isLoadingTraining = false;
+  List<String> _pendingSubordinateNames = [];
   bool _isLoading = true;
+
+  bool get _isReadOnly =>
+      widget.isReadOnlyPreview ||
+      widget.user.idVaiTro == 1 ||
+      widget.user.tenDangNhap.toLowerCase() == 'admin';
+
+  bool get _isGiamDoc {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return !_isReadOnly &&
+        (widget.user.idVaiTro == 2 || uname == 'giamdoc' || uname == 'bgd');
+  }
+
+  bool get _isTruongPhong {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return !_isReadOnly && (widget.user.idVaiTro == 3 || uname == 'truongphong');
+  }
+
+  String get _roleTitle {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    if (widget.user.idVaiTro == 1 || uname == 'admin') return 'Quản Trị Viên (Admin)';
+    if (widget.user.idVaiTro == 2 || uname == 'giamdoc' || uname == 'bgd') return 'Ban Giám Đốc (BOD)';
+    if (_isTruongPhong) return 'Trưởng Phòng Bộ Phận';
+    return 'Nhân Viên Chính Thức';
+  }
 
   @override
   void initState() {
     super.initState();
+    _profile = widget.user;
     _loadData();
   }
 
+  @override
+  void didUpdateWidget(covariant HomeScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.user.idNhanVien != widget.user.idNhanVien ||
+        oldWidget.user.tenDangNhap != widget.user.tenDangNhap) {
+      _profile = widget.user;
+      _loadData();
+    }
+  }
+
   Future<void> _loadData() async {
+    final id = widget.user.idNhanVien;
+    final isSynthetic = id == 999 || id == 888;
     setState(() => _isLoading = true);
     try {
-      final res = await _api.getDssResult(widget.user.idNhanVien);
+      if (_isReadOnly) {
+        final iot = await _api.getIotKpiSync(id);
+        if (mounted) {
+          setState(() {
+            _profile = widget.user;
+            _dssResult = null;
+            _trainingRec = null;
+            _iotSync = iot.isNotEmpty ? iot : null;
+            _isLoading = false;
+          });
+        }
+        return;
+      }
+
+      final targetTrainId = _selectedTrainingEmpId ?? id;
+      final results = await Future.wait<dynamic>([
+        isSynthetic ? Future<NhanVien?>.value(null) : _api.getEmployeeById(id),
+        isSynthetic ? Future<DssResult?>.value(null) : _api.getDssResult(id),
+        _api.getIotKpiSync(id),
+        _api.getTrainingRecommendations(targetTrainId),
+        _isTruongPhong
+            ? _api.getManagerEvaluations(id)
+            : Future<List<Map<String, dynamic>>>.value(const []),
+        _isTruongPhong
+            ? _api.getAllEmployees()
+            : Future<List<NhanVien>>.value(const []),
+      ]);
       if (mounted) {
+        final freshEmp = results[0] as NhanVien?;
+        final iotMap = results[2] is Map
+            ? Map<String, dynamic>.from(results[2] as Map)
+            : <String, dynamic>{};
+        final trainMap = results[3] is Map
+            ? Map<String, dynamic>.from(results[3] as Map)
+            : <String, dynamic>{};
+        final rawMgrList = results[4] as List<Map<String, dynamic>>;
+        final deptList = List<NhanVien>.from(results[5] as List<NhanVien>);
+        if (_isTruongPhong && !deptList.any((e) => e.idNhanVien == id)) {
+          deptList.insert(0, freshEmp ?? widget.user);
+        }
+        final pendingNames = rawMgrList
+            .where((e) => (e['trangThai'] ?? '').toString().toUpperCase() == 'SELF_SUBMITTED')
+            .map((e) => (e['hoTen'] ?? 'Nhân viên #${e['idNhanVien']}').toString())
+            .toList();
         setState(() {
-          _dssResult = res;
+          _profile = freshEmp ?? widget.user;
+          _dssResult = results[1] as DssResult?;
+          _iotSync = iotMap.isNotEmpty ? iotMap : null;
+          _trainingRec = trainMap['forbidden'] == true ? null : trainMap;
+          _deptEmployees = deptList;
+          _selectedTrainingEmpId = deptList.any((e) => e.idNhanVien == targetTrainId)
+              ? targetTrainId
+              : id;
+          _pendingSubordinateNames = pendingNames;
           _isLoading = false;
         });
       }
@@ -48,21 +148,26 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Color _getBoxColor(String boxName) {
-    if (boxName.contains('Star') || boxName.contains('Ngôi sao')) {
+    final b = boxName.toLowerCase();
+    if (b.contains('star') || b.contains('ngôi sao')) {
       return AppTheme.success;
     }
-    if (boxName.contains('High Potential') ||
-        boxName.contains('Tiềm năng cao')) {
+    if (b.contains('high potential') || b.contains('tiềm năng cao')) {
       return AppTheme.primaryLight;
     }
-    if (boxName.contains('High Performer') ||
-        boxName.contains('Core') ||
-        boxName.contains('Trụ cột')) {
+    if (b.contains('high performer') || b.contains('core') || b.contains('trụ cột')) {
       return AppTheme.secondary;
     }
-    if (boxName.contains('cải thiện') ||
-        boxName.contains('Dilemma') ||
-        boxName.contains('Enigma')) {
+    if (b.contains('solid') ||
+        b.contains('chuyên môn vững') ||
+        b.contains('effective') ||
+        b.contains('trung bình')) {
+      return AppTheme.info;
+    }
+    if (b.contains('cải thiện') ||
+        b.contains('dilemma') ||
+        b.contains('enigma') ||
+        b.contains('chưa phát huy')) {
       return AppTheme.warning;
     }
     return AppTheme.danger;
@@ -81,6 +186,29 @@ class _HomeScreenState extends State<HomeScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              if (_isReadOnly) ...[
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFEFF6FF),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: const Color(0xFFBFDBFE)),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(Icons.visibility_outlined, size: 18, color: AppTheme.primary),
+                      SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Chế độ xem thử (Chỉ đọc) — Admin không thể nộp hoặc duyệt KPI.',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.primaryDark),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
               // User Profile Card
               _buildProfileCard(),
               const SizedBox(height: 16),
@@ -97,15 +225,18 @@ class _HomeScreenState extends State<HomeScreen> {
               _buildEmployeeTrainingCard(),
               const SizedBox(height: 16),
 
-              // Banner nhắc nhở duyệt phiếu dành cho Trưởng phòng
-              if (widget.user.idVaiTro == 3 ||
-                  widget.user.tenDangNhap.toLowerCase() == 'truongphong') ...[
-                _buildManagerReviewAlertBanner(),
+              // Công cụ quản lý phòng ban dành riêng cho Trưởng phòng
+              if (_isTruongPhong) ...[
+                _buildDepartmentShortcutsCard(),
+                if (_pendingSubordinateNames.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  _buildManagerReviewAlertBanner(),
+                ],
                 const SizedBox(height: 16),
               ],
 
               // Quick Actions
-              _buildQuickActions(),
+              if (!_isReadOnly) _buildQuickActions(),
               const SizedBox(height: 24),
             ],
           ),
@@ -115,85 +246,143 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildProfileCard() {
+    final idCode = '#${_profile.idNhanVien.toString().padLeft(4, '0')}';
     return Card(
       elevation: 1,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(20),
         side: const BorderSide(color: AppTheme.border),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Row(
-          children: [
-            Container(
-              width: 58,
-              height: 58,
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [AppTheme.primary, AppTheme.secondary],
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                ),
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: AppTheme.primary.withValues(alpha: 0.3),
-                    blurRadius: 10,
-                    offset: const Offset(0, 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(20),
+        onTap: () => showEmployeeProfileDetailSheet(
+          context,
+          _profile,
+          roleTitle: _roleTitle,
+          iotSync: _iotSync,
+          onEditContact: (_profile.idNhanVien == 999 || _profile.idNhanVien == 888)
+              ? null
+              : () => showEditContactDialog(
+                    context,
+                    _profile,
+                    roleTitle: _roleTitle,
+                    onSaved: _loadData,
                   ),
-                ],
-              ),
-              child: Center(
-                child: Text(
-                  widget.user.initials,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 24,
-                    fontWeight: FontWeight.bold,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Row(
+            children: [
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [AppTheme.primary, AppTheme.secondary],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  shape: BoxShape.circle,
+                  boxShadow: [
+                    BoxShadow(
+                      color: AppTheme.primary.withValues(alpha: 0.3),
+                      blurRadius: 10,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Center(
+                  child: Text(
+                    _profile.initials,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      _profile.hoTen,
+                      style: const TextStyle(
+                        fontSize: 17.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '@${_profile.tenDangNhap} • Mã NV $idCode',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                        color: AppTheme.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _profile.email.isNotEmpty ? _profile.email : _roleTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: AppTheme.textMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primary.withValues(alpha: 0.1),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Text(
+                            _profile.idPhongBan != null ? _profile.phongBanLabel : _roleTitle,
+                            style: const TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              color: AppTheme.primary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
+                  Icon(Icons.chevron_right_rounded, color: AppTheme.textMuted),
                   Text(
-                    widget.user.hoTen,
-                    style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: AppTheme.textPrimary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '@${widget.user.tenDangNhap} • ID #${widget.user.idNhanVien}',
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w500,
-                      color: AppTheme.textSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.user.email,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: AppTheme.textMuted,
-                    ),
+                    'Chi tiết',
+                    style: TextStyle(fontSize: 10, color: AppTheme.textMuted, fontWeight: FontWeight.w600),
                   ),
                 ],
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
 
   Widget _buildMetricsGrid() {
+    final isSynthetic = _profile.idNhanVien == 999 || _profile.idNhanVien == 888;
+    final attScore = (_iotSync?['diemChuyenCan'] as num?)?.toDouble();
+    final attRate = ((_iotSync?['tiLeDungGio'] ?? _iotSync?['tiLeChuyenCan']) as num?)?.toDouble();
+    final attValue = attScore != null ? '${attScore.toStringAsFixed(1)} ⭐' : '--';
+    final attHint = attRate != null
+        ? 'Đúng giờ ${attRate.toStringAsFixed(0)}%'
+        : 'Mốc đúng giờ 08:00';
+
     return Row(
       children: [
         Expanded(
@@ -201,7 +390,7 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               _metricTile(
                 label: 'THÂM NIÊN',
-                value: widget.user.thamNienHienThi,
+                value: isSynthetic ? 'Hệ thống' : _profile.thamNienHienThi,
                 hint: 'Tại công ty',
                 icon: Icons.business_rounded,
                 color: AppTheme.primary,
@@ -209,7 +398,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 12),
               _metricTile(
                 label: 'CÙNG CHỨC VỤ',
-                value: '${widget.user.namCungChucVu} năm',
+                value: isSynthetic ? '--' : '${_profile.namCungChucVu} năm',
                 hint: 'Vị trí hiện tại',
                 icon: Icons.badge_outlined,
                 color: AppTheme.warning,
@@ -223,7 +412,7 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               _metricTile(
                 label: 'KINH NGHIỆM',
-                value: '${widget.user.tongNamKinhNghiem} năm',
+                value: isSynthetic ? '--' : '${_profile.tongNamKinhNghiem} năm',
                 hint: 'Tổng số năm',
                 icon: Icons.work_history_rounded,
                 color: AppTheme.secondary,
@@ -231,8 +420,8 @@ class _HomeScreenState extends State<HomeScreen> {
               const SizedBox(height: 12),
               _metricTile(
                 label: 'CHUYÊN CẦN',
-                value: '4.8 ⭐',
-                hint: 'Đúng giờ 96%',
+                value: attValue,
+                hint: attHint,
                 icon: Icons.fingerprint_rounded,
                 color: AppTheme.success,
               ),
@@ -437,17 +626,24 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
+            ] else if (_isReadOnly) ...[
+              const Text(
+                'Tài khoản ADMIN đang ở chế độ xem thử giao diện và không có kết quả DSS cá nhân.',
+                style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
+              ),
             ] else ...[
               const Text(
                 'Chưa có kết quả 9-Box kỳ này.',
                 style: TextStyle(fontSize: 13, color: AppTheme.textSecondary),
               ),
-              const SizedBox(height: 10),
-              ElevatedButton.icon(
-                onPressed: () => widget.onNavigateTab(1),
-                icon: const Icon(Icons.rate_review_rounded, size: 16),
-                label: const Text('Tự chấm điểm'),
-              ),
+              if (!_isGiamDoc && !_isReadOnly) ...[
+                const SizedBox(height: 10),
+                ElevatedButton.icon(
+                  onPressed: () => widget.onNavigateTab(1),
+                  icon: const Icon(Icons.rate_review_rounded, size: 16),
+                  label: const Text('Tự chấm điểm'),
+                ),
+              ],
             ],
           ],
         ),
@@ -478,7 +674,31 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _onSelectTrainingEmployee(int? empId) async {
+    if (empId == null) return;
+    setState(() {
+      _selectedTrainingEmpId = empId;
+      _isLoadingTraining = true;
+    });
+    final trainMap = await _api.getTrainingRecommendations(empId);
+    if (!mounted) return;
+    setState(() {
+      _trainingRec = trainMap['forbidden'] == true ? null : trainMap;
+      _isLoadingTraining = false;
+    });
+  }
+
   Widget _buildEmployeeTrainingCard() {
+    final rawRecs = _trainingRec?['recommendations'] ?? _trainingRec?['danhSachKhoaHoc'];
+    final recs = rawRecs is List
+        ? rawRecs
+            .whereType<Map>()
+            .map((e) => Map<String, dynamic>.from(e))
+            .where((c) => (c['khoaHoc'] ?? c['tenKhoaHoc'] ?? '').toString().isNotEmpty)
+            .toList()
+        : <Map<String, dynamic>>[];
+    final gap = (_trainingRec?['competencyGap'] ?? '').toString().trim();
+
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(18),
@@ -489,7 +709,7 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 const Expanded(
                   child: Text(
-                    '🎓 Lộ Trình Đào Tạo Đề Xuất (AI KNN)',
+                    '🎓 Gợi Ý Đào Tạo (AI KNN)',
                     style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
@@ -498,73 +718,169 @@ class _HomeScreenState extends State<HomeScreen> {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: AppTheme.success.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: const Text(
-                    'PHÙ HỢP 94.5%',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      color: AppTheme.success,
+                if (recs.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AppTheme.primary.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      '${recs.length} khóa học',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.primary,
+                      ),
                     ),
                   ),
-                ),
               ],
             ),
-            const SizedBox(height: 12),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: AppTheme.primary.withValues(alpha: 0.04),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: AppTheme.primary.withValues(alpha: 0.15),
+            if (_isTruongPhong && _deptEmployees.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              DropdownButtonFormField<int>(
+                initialValue: _deptEmployees.any((e) => e.idNhanVien == _selectedTrainingEmpId)
+                    ? _selectedTrainingEmpId
+                    : _deptEmployees.first.idNhanVien,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Xem gợi ý cho nhân sự phòng ban',
+                  isDense: true,
+                  contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                ),
+                items: _deptEmployees
+                    .map((e) => DropdownMenuItem<int>(
+                          value: e.idNhanVien,
+                          child: Text(
+                            '#${e.idNhanVien} - ${e.hoTen}${e.idNhanVien == widget.user.idNhanVien ? " (Bạn)" : ""}',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12.5),
+                          ),
+                        ))
+                    .toList(),
+                onChanged: _isLoadingTraining ? null : _onSelectTrainingEmployee,
+              ),
+            ],
+            if (gap.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Khoảng trống năng lực: $gap',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppTheme.textSecondary,
                 ),
               ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Icon(
-                    Icons.school_rounded,
-                    color: AppTheme.primary,
-                    size: 24,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
+            ],
+            const SizedBox(height: 12),
+            if (_isReadOnly)
+              const Text(
+                'Tài khoản ADMIN đang ở chế độ xem thử nên không tải gợi ý đào tạo cá nhân.',
+                style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
+              )
+            else if (_isLoading || _isLoadingTraining)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(14),
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              )
+            else if (recs.isNotEmpty)
+              Column(
+                children: recs.asMap().entries.map((entry) {
+                  final i = entry.key;
+                  final course = entry.value;
+                  final courseTitle = (course['khoaHoc'] ?? course['tenKhoaHoc'] ?? '').toString();
+                  final matchNum = (course['tiLePhuHop'] as num?)?.toDouble();
+                  final duration = (course['thoiLuong'] ?? '').toString();
+                  final field = (course['linhVuc'] ?? course['hinhThuc'] ?? '').toString();
+                  final reason = (course['lyDoDeXuat'] ?? '').toString().trim();
+                  return Container(
+                    margin: EdgeInsets.only(bottom: i == recs.length - 1 ? 0 : 10),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: AppTheme.primary.withValues(alpha: 0.04),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AppTheme.primary.withValues(alpha: 0.15),
+                      ),
+                    ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: const [
-                        Text(
-                          'Kỹ năng Lập trình Thực chiến, Clean Code & SQL',
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            color: AppTheme.textPrimary,
-                          ),
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Icon(
+                              Icons.school_rounded,
+                              color: AppTheme.primary,
+                              size: 20,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                courseTitle,
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppTheme.textPrimary,
+                                ),
+                              ),
+                            ),
+                            if (matchNum != null) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: AppTheme.success.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  '${matchNum.toStringAsFixed(1)}%',
+                                  style: const TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: AppTheme.success,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                        SizedBox(height: 3),
-                        Text(
-                          'Thời lượng: 32 giờ • Bù đắp Kỹ năng Chuyên môn để hướng tới mục tiêu tăng lương & thăng chức đợt tới.',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: AppTheme.textSecondary,
-                            height: 1.35,
+                        if (duration.isNotEmpty || field.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            [
+                              if (field.isNotEmpty) field,
+                              if (duration.isNotEmpty) 'Thời lượng: $duration',
+                            ].join(' • '),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppTheme.textSecondary,
+                            ),
                           ),
-                        ),
+                        ],
+                        if (reason.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            reason,
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              color: AppTheme.textMuted,
+                              height: 1.3,
+                            ),
+                          ),
+                        ],
                       ],
                     ),
-                  ),
-                ],
+                  );
+                }).toList(),
+              )
+            else
+              const Text(
+                'Chưa có gợi ý khóa đào tạo cho tài khoản này.',
+                style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
               ),
-            ),
           ],
         ),
       ),
@@ -577,18 +893,20 @@ class _HomeScreenState extends State<HomeScreen> {
       children: [
         Row(
           children: [
-            Expanded(
-              child: ElevatedButton.icon(
-                onPressed: () => widget.onNavigateTab(1),
-                icon: const Icon(Icons.edit_note_rounded, size: 20),
-                label: const Text('Tự Đánh Giá'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.primary,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
+            if (!_isGiamDoc) ...[
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: () => widget.onNavigateTab(1),
+                  icon: const Icon(Icons.edit_note_rounded, size: 20),
+                  label: const Text('Tự Đánh Giá'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.primary,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 12),
+              const SizedBox(width: 12),
+            ],
             Expanded(
               child: ElevatedButton.icon(
                 onPressed: () => widget.onNavigateTab(2),
@@ -606,7 +924,124 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _buildDepartmentShortcutsCard() {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.domain_rounded, color: AppTheme.primary, size: 18),
+              SizedBox(width: 6),
+              Text(
+                'Quản lý phòng ban',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  color: AppTheme.textPrimary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Dữ liệu lọc theo phạm vi phòng ban của bạn (đồng bộ Web).',
+            style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _deptShortcutBtn(
+                  icon: Icons.groups_rounded,
+                  label: 'Nhân sự',
+                  color: AppTheme.primary,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => EmployeeDirectoryScreen(currentUser: widget.user),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _deptShortcutBtn(
+                  icon: Icons.fingerprint_rounded,
+                  label: 'Chấm công',
+                  color: AppTheme.secondary,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => IotAttendanceScreen(currentUser: widget.user),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _deptShortcutBtn(
+                  icon: Icons.warning_amber_rounded,
+                  label: 'Cảnh báo AI',
+                  color: AppTheme.warning,
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => DepartmentRiskScreen(currentUser: widget.user),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _deptShortcutBtn({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: color.withValues(alpha: 0.25)),
+        ),
+        child: Column(
+          children: [
+            Icon(icon, size: 20, color: color),
+            const SizedBox(height: 5),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildManagerReviewAlertBanner() {
+    final count = _pendingSubordinateNames.length;
+    final preview = _pendingSubordinateNames.length <= 2
+        ? '${_pendingSubordinateNames.join(' và ')} đã nộp phiếu. Chờ thẩm định.'
+        : '${_pendingSubordinateNames.take(2).join(', ')} và ${count - 2} nhân sự khác đã nộp phiếu. Chờ thẩm định.';
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -657,9 +1092,9 @@ class _HomeScreenState extends State<HomeScreen> {
                   color: AppTheme.warning,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: const Text(
-                  '2 phiếu chờ chấm',
-                  style: TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                child: Text(
+                  '$count phiếu chờ chấm',
+                  style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
                 ),
               ),
             ],
@@ -674,9 +1109,9 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Phạm Minh Tuấn và Đỗ Thu Hà đã nộp phiếu. Chờ thẩm định.',
-            style: TextStyle(color: Colors.white70, fontSize: 11),
+          Text(
+            preview,
+            style: const TextStyle(color: Colors.white70, fontSize: 11),
           ),
           const SizedBox(height: 12),
           SizedBox(

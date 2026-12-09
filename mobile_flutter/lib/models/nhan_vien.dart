@@ -20,6 +20,13 @@ class NhanVien {
   final int namCungChucVu;
   final int namTuKhiThangChuc;
   final int namVoiQuanLyHienTai;
+  final String? tenPhongBan;
+  final String? tenChucVu;
+  final int? idNguoiQuanLy;
+  final String? tenNguoiQuanLy;
+  final bool coTaiKhoan;
+  final bool trangThaiHoatDong;
+  final String? roleCode;
 
   NhanVien({
     required this.idNhanVien,
@@ -43,6 +50,13 @@ class NhanVien {
     this.namCungChucVu = 0,
     this.namTuKhiThangChuc = 0,
     this.namVoiQuanLyHienTai = 0,
+    this.tenPhongBan,
+    this.tenChucVu,
+    this.idNguoiQuanLy,
+    this.tenNguoiQuanLy,
+    this.coTaiKhoan = true,
+    this.trangThaiHoatDong = true,
+    this.roleCode,
   });
 
   factory NhanVien.fromJson(Map<String, dynamic> json) {
@@ -60,9 +74,13 @@ class NhanVien {
       }
     }
 
+    final uname = (json['tenDangNhap'] ?? json['username'] ?? '') as String;
+    final hasAcc = json['coTaiKhoan'] is bool
+        ? json['coTaiKhoan'] as bool
+        : !uname.toLowerCase().startsWith('pending_nv_');
     return NhanVien(
       idNhanVien: json['idNhanVien'] as int? ?? 0,
-      tenDangNhap: (json['tenDangNhap'] ?? json['username'] ?? '') as String,
+      tenDangNhap: uname,
       matKhau: json['matKhau'] as String?,
       hoTen: (json['hoTen'] ?? 'Nhân viên') as String,
       email: json['email'] as String? ?? '',
@@ -82,6 +100,13 @@ class NhanVien {
       namCungChucVu: json['namCungChucVu'] as int? ?? 0,
       namTuKhiThangChuc: json['namTuKhiThangChuc'] as int? ?? 0,
       namVoiQuanLyHienTai: json['namVoiQuanLyHienTai'] as int? ?? 0,
+      tenPhongBan: json['tenPhongBan'] as String?,
+      tenChucVu: json['tenChucVu'] as String?,
+      idNguoiQuanLy: json['idNguoiQuanLy'] as int?,
+      tenNguoiQuanLy: json['tenNguoiQuanLy'] as String?,
+      coTaiKhoan: hasAcc,
+      trangThaiHoatDong: json['trangThaiHoatDong'] as bool? ?? true,
+      roleCode: (json['roleCode'] ?? json['role']) as String?,
     );
   }
 
@@ -141,6 +166,48 @@ class NhanVien {
     final m = ((idNhanVien * 3) % 11) + 1;
     final d = ((idNhanVien * 7) % 27) + 1;
     return '$namTaiCongTy năm $m tháng $d ngày';
+  }
+
+  String get phongBanLabel {
+    switch (idPhongBan) {
+      case 1:
+        return 'Khối Công nghệ thông tin';
+      case 2:
+        return 'Kinh Doanh & Tiếp Thị';
+      case 3:
+        return 'Nhân Sự & Hành Chính';
+      case 4:
+        return 'Kế Toán & Tài Chính';
+      case 5:
+        return 'Vận Hành';
+      default:
+        return 'Chưa cập nhật';
+    }
+  }
+
+  String get trinhDoHocVanLabel {
+    switch (trinhDoHocVan) {
+      case 1:
+        return 'Trung cấp / THPT';
+      case 2:
+        return 'Cao đẳng';
+      case 3:
+        return 'Đại học';
+      case 4:
+        return 'Thạc sĩ';
+      case 5:
+        return 'Tiến sĩ';
+      default:
+        return 'Chưa cập nhật';
+    }
+  }
+
+  String get ngayVaoLamHienThi {
+    final raw = ngayVaoLam?.trim();
+    if (raw == null || raw.isEmpty) return 'Chưa cập nhật';
+    final parts = raw.split('T').first.split('-');
+    if (parts.length == 3) return '${parts[2]}/${parts[1]}/${parts[0]}';
+    return raw;
   }
 
   String get initials {

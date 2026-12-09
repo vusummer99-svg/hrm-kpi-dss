@@ -50,60 +50,60 @@ class _AiChatScreenState extends State<AiChatScreen> {
     _quickPrompts.clear();
     if (isExec) {
       _quickPrompts.addAll([
-        '🎯 Ai nguy cơ nghỉ việc cao nhất?',
-        '🎓 Gợi ý khóa học cho nhân viên',
-        '🚩 Soi thiên vị chấm điểm',
-        '💬 Cảm xúc & Sức khỏe tinh thần',
-        '📊 Tóm tắt điều hành toàn công ty',
+        'Ai có nguy cơ nghỉ việc cao nhất?',
+        'Gợi ý khóa học cho nhân viên',
+        'Kiểm tra thiên vị chấm điểm',
+        'Đánh giá cảm xúc & sức khỏe tinh thần',
+        'Tóm tắt tình hình công ty hôm nay',
       ]);
       _messages.add(
         AiChatMessage(
           text:
-              'Xin chào **${widget.currentUser?.hoTen ?? 'Ban Giám Đốc'}**! Tôi có thể hỗ trợ bạn tra cứu nhanh:\n\n'
-              '• 🎯 **Rủi ro nghỉ việc:** Phát hiện nhân sự có nguy cơ rời bỏ để kịp thời giữ chân.\n'
-              '• 🎓 **Kế hoạch đào tạo:** Khóa học đề xuất nâng cao kỹ năng cho đội ngũ.\n'
-              '• 🚩 **Kiểm tra thiên vị:** Phát hiện các trường hợp chênh lệch điểm đánh giá bất thường.\n'
-              '• 💬 **Sức khỏe tinh thần:** Đo lường cảm xúc & mức độ hài lòng của nhân sự.\n'
-              '• 📊 **Báo cáo tổng quan:** Tóm tắt tình hình nhân sự toàn công ty hôm nay.\n\n'
-              'Bạn có thể gõ câu hỏi hoặc bấm vào gợi ý bên dưới để tra cứu ngay! 👇',
+              'Xin chào **${widget.currentUser?.hoTen ?? 'Ban Giám đốc'}**! Tôi có thể hỗ trợ bạn:\n\n'
+              '• 🎯 **Rủi ro nghỉ việc:** Nhân sự có nguy cơ rời bỏ.\n'
+              '• 🎓 **Đào tạo:** Khóa học đề xuất nâng cao kỹ năng.\n'
+              '• 🚩 **Kiểm tra thiên vị:** Chênh lệch điểm đánh giá bất thường.\n'
+              '• 💬 **Sức khỏe tinh thần:** Cảm xúc & mức độ hài lòng.\n'
+              '• 📊 **Báo cáo tổng quan & 9-Box:** Tình hình nhân sự toàn công ty.\n\n'
+              'Hãy nhập câu hỏi hoặc chọn nhanh gợi ý bên dưới.',
           isUser: false,
           timestamp: DateTime.now(),
           modelType: 'GENERAL',
-          modelName: 'Trợ Lý Điều Hành',
+          modelName: 'Trợ lý điều hành',
           suggestions: [
-            '🎯 Ai có nguy cơ nghỉ việc cao nhất?',
-            '🎓 Gợi ý khóa học cho nhân viên',
-            '🚩 Kiểm tra thiên vị / trù dập điểm',
-            '💬 Đánh giá cảm xúc & sức khỏe tinh thần',
-            '📊 Tóm tắt tình hình công ty hôm nay',
+            'Ai có nguy cơ nghỉ việc cao nhất?',
+            'Gợi ý khóa học cho nhân viên',
+            'Kiểm tra thiên vị / trù dập điểm',
+            'Đánh giá cảm xúc & sức khỏe tinh thần',
+            'Tóm tắt tình hình công ty hôm nay',
           ],
         ),
       );
     } else {
       _quickPrompts.addAll([
-        '🎓 Gợi ý khóa đào tạo cho tôi',
-        '📝 Hướng dẫn cách đạt chuẩn KPI',
-        '⏱️ Quy định chấm công IoT',
-        '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box',
+        'Gợi ý khóa đào tạo cho tôi',
+        'Hướng dẫn cách đạt chuẩn KPI',
+        'Quy định chấm công',
+        'Bí quyết đạt nhóm Ngôi Sao 9-Box',
       ]);
       _messages.add(
         AiChatMessage(
           text:
-              'Xin chào **${widget.currentUser?.hoTen ?? 'bạn'}**! Tôi sẵn sàng đồng hành hỗ trợ bạn phát triển sự nghiệp:\n\n'
-              '• 🎓 **Gợi ý đào tạo:** Khóa học phù hợp nhất để nâng cao chuyên môn & kỹ năng mềm.\n'
-              '• 📝 **Tư vấn KPI:** Hướng dẫn cách thức tự đánh giá và hoàn thành mục tiêu tháng.\n'
-              '• ⏱️ **Chấm công IoT:** Quy định giờ giấc và cách tính điểm chuyên cần tự động.\n'
-              '• ⭐ **Lộ trình thăng tiến:** Bí quyết phấn đấu đạt nhóm Ngôi Sao để tăng lương và thăng chức.\n\n'
-              'Bạn hãy chọn một trong các gợi ý bên dưới hoặc đặt câu hỏi tự nhiên nhé! 👇',
+              'Xin chào **${widget.currentUser?.hoTen ?? 'bạn'}**! Tôi có thể hỗ trợ bạn:\n\n'
+              '• 🎓 **Đào tạo:** Khóa học nâng cao kỹ năng chuyên môn & kỹ năng mềm.\n'
+              '• 📝 **Tư vấn KPI:** Hướng dẫn đánh giá & công thức DSS 60/40.\n'
+              '• ⏱️ **Máy chấm công:** Quy định giờ giấc và điểm chuyên cần.\n'
+              '• ⭐ **Lộ trình 9-Box:** Bí quyết đạt nhóm Ngôi Sao Nòng Cốt.\n\n'
+              'Hãy nhập câu hỏi hoặc chọn nhanh gợi ý bên dưới.',
           isUser: false,
           timestamp: DateTime.now(),
           modelType: 'EMPLOYEE_GENERAL',
-          modelName: 'Trợ Lý Kỹ Năng & KPI',
+          modelName: 'Trợ lý AI cá nhân',
           suggestions: [
-            '🎓 Gợi ý khóa đào tạo cho tôi',
-            '📝 Hướng dẫn cách đạt chuẩn KPI',
-            '⏱️ Quy định chấm công IoT',
-            '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box',
+            'Gợi ý khóa đào tạo cho tôi',
+            'Hướng dẫn cách đạt chuẩn KPI',
+            'Quy định chấm công',
+            'Bí quyết đạt nhóm Ngôi Sao 9-Box',
           ],
         ),
       );
@@ -209,19 +209,17 @@ class _AiChatScreenState extends State<AiChatScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    widget.isExecutive
-                        ? 'Trợ Lý AI Điều Hành BOD'
-                        : 'Trợ Lý AI Học Tập & Kỹ Năng',
-                    style: const TextStyle(
+                  const Text(
+                    'Trợ lý AI',
+                    style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.bold,
                     ),
                   ),
                   Text(
                     widget.isExecutive
-                        ? 'Online • Trợ lý điều hành nhân sự'
-                        : 'Online • Trợ lý phát triển sự nghiệp & KPI',
+                        ? 'Trực tuyến • Hỗ trợ quản trị nhân sự'
+                        : 'Trực tuyến • Hỗ trợ KPI & chấm công',
                     style: const TextStyle(
                       fontSize: 11,
                       color: AppTheme.textMuted,
@@ -376,9 +374,18 @@ class _AiChatScreenState extends State<AiChatScreen> {
       } else if (msg.modelType == 'KPI_GUIDE') {
         badgeColor = Colors.indigo;
         modelIcon = Icons.assignment_turned_in_rounded;
-      } else if (msg.modelType == 'IOT_GUIDE') {
+      } else if (msg.modelType == 'ATTENDANCE_GUIDE' || msg.modelType == 'IOT_GUIDE') {
         badgeColor = AppTheme.secondary;
         modelIcon = Icons.fingerprint_rounded;
+      } else if (msg.modelType == 'SECURITY_RESTRICTED') {
+        badgeColor = AppTheme.danger;
+        modelIcon = Icons.lock_outline_rounded;
+      } else if (msg.modelType == 'UNKNOWN') {
+        badgeColor = Colors.blueGrey;
+        modelIcon = Icons.help_outline_rounded;
+      } else if (msg.modelType == 'SMALLTALK') {
+        badgeColor = AppTheme.primary;
+        modelIcon = Icons.chat_outlined;
       }
 
       return Padding(
@@ -439,8 +446,8 @@ class _AiChatScreenState extends State<AiChatScreen> {
                           const Divider(height: 1),
                           const SizedBox(height: 8),
                         ],
-                        SelectableText(
-                          msg.text,
+                        SelectableText.rich(
+                          _buildFormattedTextSpan(msg.text),
                           style: const TextStyle(
                             fontSize: 13,
                             height: 1.45,
@@ -604,5 +611,54 @@ class _AiChatScreenState extends State<AiChatScreen> {
         ),
       ),
     );
+  }
+
+  TextSpan _buildFormattedTextSpan(String text) {
+    final spans = <InlineSpan>[];
+    final pattern = RegExp(r'\*\*(.+?)\*\*|`([^`]+)`|\*([^*]+)\*');
+    var lastEnd = 0;
+
+    for (final match in pattern.allMatches(text)) {
+      if (match.start > lastEnd) {
+        spans.add(TextSpan(text: text.substring(lastEnd, match.start)));
+      }
+      final boldText = match.group(1);
+      final codeText = match.group(2);
+      final italicText = match.group(3);
+      if (boldText != null) {
+        spans.add(
+          TextSpan(
+            text: boldText,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+        );
+      } else if (codeText != null) {
+        spans.add(
+          TextSpan(
+            text: codeText,
+            style: TextStyle(
+              fontFamily: 'monospace',
+              fontSize: 12,
+              backgroundColor: Colors.grey.shade200,
+              color: AppTheme.primaryDark,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        );
+      } else if (italicText != null) {
+        spans.add(
+          TextSpan(
+            text: italicText,
+            style: const TextStyle(fontStyle: FontStyle.italic),
+          ),
+        );
+      }
+      lastEnd = match.end;
+    }
+
+    if (lastEnd < text.length) {
+      spans.add(TextSpan(text: text.substring(lastEnd)));
+    }
+    return TextSpan(children: spans);
   }
 }

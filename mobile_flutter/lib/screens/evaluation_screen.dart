@@ -8,11 +8,13 @@ import '../theme/app_theme.dart';
 class EvaluationScreen extends StatefulWidget {
   final NhanVien user;
   final Function(int targetTab) onNavigateTab;
+  final bool isReadOnlyPreview;
 
   const EvaluationScreen({
     super.key,
     required this.user,
     required this.onNavigateTab,
+    this.isReadOnlyPreview = false,
   });
 
   @override
@@ -51,6 +53,11 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   bool _loadingSubordinates = false;
   String _subordinateFilter = 'ALL'; // ALL, PENDING, COMPLETED
   Map<String, dynamic>? _selectedSubordinate;
+  List<Map<String, dynamic>> _selectedCriteriaDetails = [];
+  bool _loadingDetail = false;
+  String _loadedSelfComment = '';
+  double _weightKpi = 0.60;
+  double _weightAsk = 0.40;
 
   // Điểm do Quản lý chấm lại cho nhân viên cấp dưới
   int? _mgrKpiProgress;
@@ -62,24 +69,69 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   final TextEditingController _mgrCommentController = TextEditingController();
   bool _isSubmittingReview = false;
 
-  bool get _isManager =>
-      widget.user.idVaiTro == 3 ||
+  bool get _isAdmin =>
       widget.user.idVaiTro == 1 ||
-      widget.user.idVaiTro == 2 ||
-      widget.user.tenDangNhap.toLowerCase() == 'truongphong' ||
-      widget.user.tenDangNhap.toLowerCase() == 'bgd' ||
       widget.user.tenDangNhap.toLowerCase() == 'admin';
+
+  bool get _isReadOnly => widget.isReadOnlyPreview || _isAdmin;
+
+  bool get _isGiamDoc {
+    final uname = widget.user.tenDangNhap.toLowerCase();
+    return !_isReadOnly &&
+        (widget.user.idVaiTro == 2 || uname == 'bgd' || uname == 'giamdoc');
+  }
+
+  bool get _isManager =>
+      !_isReadOnly &&
+      (_isGiamDoc ||
+          widget.user.idVaiTro == 3 ||
+          widget.user.tenDangNhap.toLowerCase() == 'truongphong');
+
+  bool get _canEditSelectedSubordinate {
+    final st = (_selectedSubordinate?['trangThai'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
+    return !_isReadOnly && _isManager && st == 'SELF_SUBMITTED';
+  }
+
+  String _classify9Box2D(double kpi, double ask) {
+    if (kpi >= 4.0 && ask >= 4.0) return 'Star (Ngôi sao)';
+    if (kpi >= 4.0 && ask >= 3.0) return 'High Performer (Chuyên gia hiệu suất)';
+    if (kpi >= 4.0) return 'Solid Professional (Chuyên môn vững chắc)';
+    if (kpi >= 3.0 && ask >= 4.0) return 'High Potential (Tiềm năng cao)';
+    if (kpi >= 3.0 && ask >= 3.0) return 'Core Player (Trụ cột công ty)';
+    if (kpi >= 3.0) return 'Effective (Nhân viên trung bình)';
+    if (ask >= 4.0) return 'Enigma (Chưa phát huy)';
+    if (ask >= 3.0) return 'Dilemma (Cần cải thiện)';
+    return 'Risk (Nguy cơ đào thải)';
+  }
 
   @override
   void initState() {
     super.initState();
-    _loadIotSync();
+    if (!_isReadOnly) {
+      _loadDssConfig();
+      if (!_isGiamDoc) {
+        _loadIotSync();
+      }
+    }
     if (_isManager) {
       _loadSubordinates();
-      // Nếu là Trưởng phòng, mở mặc định tab Chấm điểm cấp dưới
-      if (widget.user.idVaiTro == 3 || widget.user.tenDangNhap.toLowerCase() == 'truongphong') {
-        _evaluationTabMode = 1;
-      }
+      _evaluationTabMode = 1;
+    }
+  }
+
+  Future<void> _loadDssConfig() async {
+    final cfg = await _api.getDssConfig();
+    if (!mounted) return;
+    final wk = (cfg['trongSoKpi'] as num?)?.toDouble();
+    final wa = (cfg['trongSoAsk'] as num?)?.toDouble();
+    if (wk != null && wa != null) {
+      setState(() {
+        _weightKpi = wk;
+        _weightAsk = wa;
+      });
     }
   }
 
@@ -96,11 +148,14 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   }
 
   Future<void> _loadSubordinates() async {
+    if (_isReadOnly) return;
     setState(() => _loadingSubordinates = true);
     final list = await _api.getManagerEvaluations(widget.user.idNhanVien);
     if (mounted) {
       setState(() {
-        _subordinatesList = list;
+        _subordinatesList = list
+            .where((e) => e['idNhanVien'] != widget.user.idNhanVien)
+            .toList();
         _loadingSubordinates = false;
       });
     }
@@ -144,10 +199,19 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   }
 
   double get _combinedScore {
-    return (0.6 * _calculatedKpiScore) + (0.4 * _calculatedAskScore);
+    return (_weightKpi * _calculatedKpiScore) + (_weightAsk * _calculatedAskScore);
   }
 
   Future<void> _handleSubmit() async {
+    if (_isReadOnly) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Chế độ chỉ đọc: Admin không được nộp phiếu tự đánh giá.'),
+          backgroundColor: AppTheme.danger,
+        ),
+      );
+      return;
+    }
     if (!_allCriteriaRated) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -162,7 +226,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
     setState(() => _isSubmitting = true);
 
     try {
-      await _api.submitSelfEvaluation(
+      final ok = await _api.submitSelfEvaluation(
         idNhanVien: widget.user.idNhanVien,
         scores: {
           'kpiProgress': _kpiProgress!.toDouble(),
@@ -177,6 +241,15 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
       );
 
       if (!mounted) return;
+      if (!ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Không thể nộp phiếu đánh giá. Vui lòng thử lại.'),
+            backgroundColor: AppTheme.danger,
+          ),
+        );
+        return;
+      }
 
       setState(() {
         _isSubmitted = true;
@@ -277,18 +350,87 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   // =========================================================================
   // LOGIC DÀNH CHO TRƯỞNG PHÒNG CHẤM ĐIỂM CẤP DƯỚI
   // =========================================================================
-  void _openSubordinateReview(Map<String, dynamic> item) {
+  Future<void> _openSubordinateReview(Map<String, dynamic> item) async {
+    final st = (item['trangThai'] ?? '').toString().trim().toUpperCase();
+    final isEditable = st == 'SELF_SUBMITTED';
+    final idPhieu = (item['idPhieuDanhGia'] as num?)?.toInt();
+
     setState(() {
       _selectedSubordinate = item;
-      // Không tự động chấm sẵn: để null để Quản lý tự thẩm định và chấm từng sao khách quan
+      _selectedCriteriaDetails = [];
+      _loadingDetail = idPhieu != null;
+      _loadedSelfComment = (item['nhanXetTuCham'] as String?)?.trim() ?? '';
+      // Không điền đè tự động điểm NV sang ô Quản lý khi đang chấm SELF_SUBMITTED
       _mgrKpiProgress = null;
       _mgrKpiQuality = null;
       _mgrKpiInitiative = null;
       _mgrAskKnowledge = null;
       _mgrAskSkill = null;
       _mgrAskAttitude = null;
-      _mgrCommentController.text = (item['nhanXetQuanLy'] as String?) ?? '';
+      _mgrCommentController.text = (item['nhanXetQuanLy'] as String?)?.trim() ?? '';
     });
+
+    if (idPhieu == null) return;
+    final detail = await _api.getEvaluationDetail(idPhieu);
+    if (!mounted || (_selectedSubordinate?['idPhieuDanhGia'] as num?)?.toInt() != idPhieu) {
+      return;
+    }
+    final rawList = detail?['danhSachTieuChi'];
+    final criteria = rawList is List
+        ? rawList.map((e) => Map<String, dynamic>.from(e as Map)).toList()
+        : <Map<String, dynamic>>[];
+
+    String selfNote = _loadedSelfComment;
+    String mgrNote = _mgrCommentController.text.trim();
+    for (final c in criteria) {
+      final sn = (c['nhanXetTuCham'] ?? '').toString().trim();
+      if (selfNote.isEmpty && sn.isNotEmpty) selfNote = sn;
+      final mn = (c['nhanXetQuanLy'] ?? '').toString().trim();
+      if (mgrNote.isEmpty && mn.isNotEmpty) mgrNote = mn;
+    }
+
+    int? mgrScoreAt(int idx) {
+      if (idx >= criteria.length) return null;
+      final val = (criteria[idx]['diemQuanLyCham'] as num?)?.toDouble();
+      if (val == null) return null;
+      return val.round().clamp(1, 5);
+    }
+
+    setState(() {
+      _selectedCriteriaDetails = criteria;
+      _loadedSelfComment = selfNote;
+      _mgrCommentController.text = mgrNote;
+      _loadingDetail = false;
+      // Chỉ nạp điểm quản lý đã chốt sẵn khi phiếu ở chế độ xem lại (read-only)
+      if (!isEditable) {
+        _mgrKpiProgress = mgrScoreAt(0);
+        _mgrKpiQuality = mgrScoreAt(1);
+        _mgrKpiInitiative = mgrScoreAt(2);
+        _mgrAskKnowledge = mgrScoreAt(3);
+        _mgrAskSkill = mgrScoreAt(4);
+        _mgrAskAttitude = mgrScoreAt(5);
+      }
+    });
+  }
+
+  double? _selfScoreAt(int idx, String fallbackKey) {
+    if (idx < _selectedCriteriaDetails.length) {
+      final v = (_selectedCriteriaDetails[idx]['diemTuCham'] as num?)?.toDouble();
+      if (v != null) return v;
+    }
+    final scores = _selectedSubordinate?['scores'];
+    if (scores is Map) {
+      return (scores[fallbackKey] as num?)?.toDouble();
+    }
+    return null;
+  }
+
+  String _criteriaTitleAt(int idx, String fallbackTitle) {
+    if (idx < _selectedCriteriaDetails.length) {
+      final t = (_selectedCriteriaDetails[idx]['tenTieuChi'] ?? '').toString().trim();
+      if (t.isNotEmpty) return t;
+    }
+    return fallbackTitle;
   }
 
   bool get _allMgrCriteriaRated {
@@ -316,20 +458,34 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   }
 
   double get _calculatedMgrCombinedScore {
-    return (0.6 * _calculatedMgrKpiScore) + (0.4 * _calculatedMgrAskScore);
+    return (_weightKpi * _calculatedMgrKpiScore) + (_weightAsk * _calculatedMgrAskScore);
   }
 
   String get _calculatedMgr9BoxClassification {
     if (!_allMgrCriteriaRated) return 'Đang chờ chấm đủ 6 tiêu chí';
-    final score = _calculatedMgrCombinedScore;
-    if (score >= 4.3) return 'Star (Ngôi sao)';
-    if (score >= 3.8) return 'High Potential (Tiềm năng cao)';
-    if (score >= 3.2) return 'Core Player (Trụ cột công ty)';
-    return 'Cần cải thiện (PIP)';
+    return _classify9Box2D(_calculatedMgrKpiScore, _calculatedMgrAskScore);
   }
 
   Future<void> _handleManagerApprove() async {
-    if (_selectedSubordinate == null) return;
+    if (_selectedSubordinate == null || _isReadOnly) return;
+    if (!_canEditSelectedSubordinate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Phiếu đang ở chế độ chỉ đọc (chỉ duyệt được khi SELF_SUBMITTED).'),
+          backgroundColor: AppTheme.danger,
+        ),
+      );
+      return;
+    }
+    if (_selectedSubordinate!['idNhanVien'] == widget.user.idNhanVien) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bạn không thể tự duyệt phiếu đánh giá của chính mình.'),
+          backgroundColor: AppTheme.danger,
+        ),
+      );
+      return;
+    }
 
     if (!_allMgrCriteriaRated) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -357,18 +513,33 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
         {'idChiTiet': 6, 'diemQuanLyCham': _mgrAskAttitude!, 'nhanXetQuanLy': 'Thái độ kỷ luật'},
       ];
 
-      await _api.submitManagerReview(
+      final reviewRes = await _api.submitManagerReview(
         idPhieu: idPhieu,
         scores: scoresList,
         feedback: _mgrCommentController.text.trim(),
       );
 
       if (!mounted) return;
+      if (reviewRes['success'] == false) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text((reviewRes['message'] ?? 'Không thể duyệt phiếu.').toString()),
+            backgroundColor: AppTheme.danger,
+          ),
+        );
+        return;
+      }
 
-      final kpi = _calculatedMgrKpiScore;
-      final ask = _calculatedMgrAskScore;
-      final dss = _calculatedMgrCombinedScore;
-      final box = _calculatedMgr9BoxClassification;
+      final serverDss = reviewRes['ketQuaDss'] is Map
+          ? Map<String, dynamic>.from(reviewRes['ketQuaDss'] as Map)
+          : <String, dynamic>{};
+      final kpi = (serverDss['tongDiemKpi'] as num?)?.toDouble() ?? _calculatedMgrKpiScore;
+      final ask = (serverDss['tongDiemNangLuc'] as num?)?.toDouble() ?? _calculatedMgrAskScore;
+      final dss = (serverDss['diemDanhGiaChung'] as num?)?.toDouble() ?? _calculatedMgrCombinedScore;
+      final box = (serverDss['viTri9Box'] ?? _calculatedMgr9BoxClassification).toString();
+      final policy = (serverDss['deXuat'] ?? '').toString().trim();
+      final kpiPct = (_weightKpi * 100).round();
+      final askPct = (_weightAsk * 100).round();
 
       setState(() {
         _selectedSubordinate!['trangThai'] = 'COMPLETED';
@@ -377,6 +548,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
         _selectedSubordinate!['nhanXetQuanLy'] = _mgrCommentController.text.trim();
         _selectedSubordinate = null;
       });
+      _loadSubordinates();
 
       showDialog(
         context: context,
@@ -398,7 +570,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                'Đã duyệt phiếu cho $empName. Kết quả DSS:',
+                'Đã duyệt phiếu cho $empName. Kết quả DSS từ hệ thống:',
                 style: const TextStyle(fontSize: 13),
               ),
               const SizedBox(height: 12),
@@ -410,13 +582,20 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                 ),
                 child: Column(
                   children: [
-                    _dialogRow('Điểm KPI Quản lý chốt (60%):', '${kpi.toStringAsFixed(2)} / 5.0'),
+                    _dialogRow('Điểm KPI ($kpiPct%):', '${kpi.toStringAsFixed(2)} / 5.0'),
                     const SizedBox(height: 4),
-                    _dialogRow('Điểm ASK Quản lý chốt (40%):', '${ask.toStringAsFixed(2)} / 5.0'),
+                    _dialogRow('Điểm ASK ($askPct%):', '${ask.toStringAsFixed(2)} / 5.0'),
                     const Divider(),
                     _dialogRow('Tổng điểm DSS:', '${dss.toStringAsFixed(2)} / 5.0', isBold: true),
                     const SizedBox(height: 4),
                     _dialogRow('Xếp loại 9-Box:', box, isBold: true),
+                    if (policy.isNotEmpty) ...[
+                      const Divider(),
+                      Text(
+                        policy,
+                        style: const TextStyle(fontSize: 11.5, color: AppTheme.textSecondary),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -450,12 +629,17 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
       return _buildManagerGradingFormView();
     }
 
-    // 2. Nếu đang tự điền biểu mẫu tự chấm cá nhân
-    if (_isFillingForm) {
+    // 2. Ban Giám Đốc không tự đánh giá KPI — mở thẳng danh sách duyệt phiếu cấp dưới
+    if (_isGiamDoc) {
+      return _buildSubordinatesListView();
+    }
+
+    // 3. Nếu đang tự điền biểu mẫu tự chấm cá nhân
+    if (_isFillingForm && !_isReadOnly) {
       return _buildEvaluationFormView();
     }
 
-    // 3. Nếu là Quản lý / Trưởng phòng: hiển thị thanh chuyển Tab ở trên cùng
+    // 4. Nếu là Trưởng phòng: hiển thị thanh chuyển Tab ở trên cùng
     if (_isManager) {
       return Column(
         children: [
@@ -587,7 +771,9 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
 
     final filteredList = _subordinatesList.where((item) {
       if (_subordinateFilter == 'PENDING') return item['trangThai'] == 'SELF_SUBMITTED';
-      if (_subordinateFilter == 'COMPLETED') return item['trangThai'] == 'COMPLETED';
+      if (_subordinateFilter == 'COMPLETED') {
+        return item['trangThai'] == 'COMPLETED' || item['trangThai'] == 'BOD_APPROVED';
+      }
       return true;
     }).toList();
 
@@ -728,13 +914,16 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
   Widget _buildSubordinateCard(Map<String, dynamic> item) {
     final status = item['trangThai'] as String? ?? 'DRAFT';
     final isPending = status == 'SELF_SUBMITTED';
-    final isCompleted = status == 'COMPLETED';
+    final isCompleted = status == 'COMPLETED' || status == 'BOD_APPROVED';
 
     Color statusColor = AppTheme.textMuted;
     String statusText = 'Chưa nộp phiếu';
     if (isPending) {
       statusColor = AppTheme.warning;
       statusText = 'CHỜ BẠN CHẤM & DUYỆT';
+    } else if (status == 'BOD_APPROVED') {
+      statusColor = AppTheme.success;
+      statusText = 'ĐÃ CHỐT QUYẾT SÁCH BOD';
     } else if (isCompleted) {
       statusColor = AppTheme.success;
       statusText = 'ĐÃ DUYỆT & KÍCH HOẠT DSS';
@@ -745,7 +934,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
     final thamNien = item['thamNienChiTiet'] as String? ?? '2 năm';
     final iotRate = item['iotRate'] ?? 95.5;
     final iotScore = item['iotDisciplineScore'] ?? 4.8;
-    final diemTuCham = item['diemTuChamChung'] ?? 4.3;
+    final diemTuCham = item['diemTuChamChung'];
 
     return Card(
       margin: const EdgeInsets.only(bottom: 14),
@@ -820,9 +1009,13 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                         const SizedBox(height: 2),
                         Text(
                           isPending
-                              ? '🔒 Đã nộp (Bảo mật)'
+                              ? (diemTuCham != null
+                                  ? '$diemTuCham ⭐ / 5.0 (Chờ duyệt)'
+                                  : 'Đã nộp (Mở để đối chiếu)')
                               : isCompleted
-                                  ? '$diemTuCham ⭐ / 5.0'
+                                  ? (diemTuCham != null
+                                      ? '$diemTuCham ⭐ / 5.0'
+                                      : 'Đã hoàn tất')
                                   : 'Chưa chấm',
                           style: TextStyle(
                             fontSize: 12,
@@ -945,14 +1138,20 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
     final hoTen = item['hoTen'] as String? ?? 'Nhân viên';
     final chucVu = item['chucVu'] as String? ?? 'Chuyên viên';
     final thamNien = item['thamNienChiTiet'] as String? ?? '2 năm';
-    final nhanXetTuCham = item['nhanXetTuCham'] as String? ?? 'Nhân viên không để lại nhận xét.';
+    final nhanXetTuCham = _loadedSelfComment.isNotEmpty
+        ? _loadedSelfComment
+        : 'Nhân viên không để lại nhận xét.';
+    final status = (item['trangThai'] ?? 'DRAFT').toString().trim().toUpperCase();
+    final isEditable = _canEditSelectedSubordinate;
+    final kpiPct = (_weightKpi * 100).round();
+    final askPct = (_weightAsk * 100).round();
     final iotScore = item['iotDisciplineScore'] ?? 4.8;
     final iotDays = item['iotDays'] ?? 22;
     final iotRate = item['iotRate'] ?? 95.5;
 
     return Scaffold(
       appBar: AppBar(
-        title: Text('Chấm Điểm: $hoTen'),
+        title: Text(isEditable ? 'Thẩm Định: $hoTen' : 'Chi Tiết Phiếu: $hoTen'),
         leading: IconButton(
           icon: const Icon(Icons.arrow_back_rounded),
           onPressed: () => setState(() => _selectedSubordinate = null),
@@ -1063,95 +1262,121 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
 
             const SizedBox(height: 16),
 
-            // Banner bảo mật điểm tự chấm (Blind Evaluation)
+            // Banner hướng dẫn đối chiếu điểm tự chấm (Read-only) / trạng thái khóa
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
-                color: AppTheme.secondary.withValues(alpha: 0.08),
+                color: (isEditable ? AppTheme.primary : AppTheme.textMuted).withValues(alpha: 0.08),
                 borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: AppTheme.secondary.withValues(alpha: 0.2)),
+                border: Border.all(
+                  color: (isEditable ? AppTheme.primary : AppTheme.textMuted).withValues(alpha: 0.25),
+                ),
               ),
-              child: const Row(
+              child: Row(
                 children: [
-                  Icon(Icons.shield_outlined, size: 20, color: AppTheme.secondary),
-                  SizedBox(width: 10),
+                  Icon(
+                    isEditable ? Icons.visibility_outlined : Icons.lock_outline_rounded,
+                    size: 20,
+                    color: isEditable ? AppTheme.primary : AppTheme.textSecondary,
+                  ),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Đánh giá độc lập (Blind): Ẩn điểm tự chấm để đảm bảo khách quan.',
-                      style: TextStyle(fontSize: 11, color: AppTheme.textPrimary, height: 1.3),
+                      isEditable
+                          ? 'Đối chiếu minh bạch: Điểm tự chấm của nhân viên hiển thị chỉ đọc. Quản lý tự chọn sao độc lập (không điền đè tự động).'
+                          : (status == 'DRAFT'
+                              ? 'Phiếu đang ở trạng thái DRAFT (nhân viên chưa nộp) — chỉ xem, không thể duyệt.'
+                              : 'Phiếu đã chốt ở trạng thái $status — khóa chỉnh sửa (chỉ đọc).'),
+                      style: const TextStyle(fontSize: 11, color: AppTheme.textPrimary, height: 1.3),
                     ),
                   ),
                 ],
               ),
             ),
+            if (_loadingDetail) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(minHeight: 3),
+            ],
 
             const SizedBox(height: 16),
 
-            // PHẦN 1: THẨM ĐỊNH KPI ĐỊNH LƯỢNG (60%)
-            const Row(
+            // PHẦN 1: THẨM ĐỊNH KPI ĐỊNH LƯỢNG
+            Row(
               children: [
-                Icon(Icons.track_changes_rounded, color: AppTheme.primary, size: 20),
-                SizedBox(width: 8),
+                const Icon(Icons.track_changes_rounded, color: AppTheme.primary, size: 20),
+                const SizedBox(width: 8),
                 Text(
-                  '1. Thẩm định KPI (60%)',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                  '1. Thẩm định KPI ($kpiPct%)',
+                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
                 ),
               ],
             ),
             const SizedBox(height: 10),
 
             _managerRatingTile(
-              title: 'Tiến độ hoàn thành Sprint / Task đúng hạn',
+              title: _criteriaTitleAt(0, 'Tiến độ hoàn thành Sprint / Task đúng hạn'),
+              selfScore: _selfScoreAt(0, 'kpiProgress'),
               currentScore: _mgrKpiProgress,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrKpiProgress = v),
             ),
             const SizedBox(height: 8),
 
             _managerRatingTile(
-              title: 'Chất lượng bàn giao & Tỷ lệ lỗi (Defect Rate)',
+              title: _criteriaTitleAt(1, 'Chất lượng bàn giao & Tỷ lệ lỗi (Defect Rate)'),
+              selfScore: _selfScoreAt(1, 'kpiQuality'),
               currentScore: _mgrKpiQuality,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrKpiQuality = v),
             ),
             const SizedBox(height: 8),
 
             _managerRatingTile(
-              title: 'Đóng góp sáng kiến & Tối ưu quy trình làm việc',
+              title: _criteriaTitleAt(2, 'Đóng góp sáng kiến & Tối ưu quy trình làm việc'),
+              selfScore: _selfScoreAt(2, 'kpiInitiative'),
               currentScore: _mgrKpiInitiative,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrKpiInitiative = v),
             ),
 
             const SizedBox(height: 18),
 
-            // PHẦN 2: THẨM ĐỊNH NĂNG LỰC ASK (40%)
-            const Row(
+            // PHẦN 2: THẨM ĐỊNH NĂNG LỰC ASK
+            Row(
               children: [
-                Icon(Icons.psychology_rounded, color: AppTheme.secondary, size: 20),
-                SizedBox(width: 8),
+                const Icon(Icons.psychology_rounded, color: AppTheme.secondary, size: 20),
+                const SizedBox(width: 8),
                 Text(
-                  '2. Thẩm định ASK (40%)',
-                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                  '2. Thẩm định ASK ($askPct%)',
+                  style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
                 ),
               ],
             ),
             const SizedBox(height: 10),
 
             _managerRatingTile(
-              title: 'K (Knowledge - Kiến thức nghiệp vụ & Giải pháp công nghệ)',
+              title: _criteriaTitleAt(3, 'K (Knowledge - Kiến thức nghiệp vụ & Giải pháp công nghệ)'),
+              selfScore: _selfScoreAt(3, 'askKnowledge'),
               currentScore: _mgrAskKnowledge,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrAskKnowledge = v),
             ),
             const SizedBox(height: 8),
 
             _managerRatingTile(
-              title: 'S (Skill - Kỹ năng chuyên môn thực chiến & Giải quyết vấn đề)',
+              title: _criteriaTitleAt(4, 'S (Skill - Kỹ năng chuyên môn thực chiến & Giải quyết vấn đề)'),
+              selfScore: _selfScoreAt(4, 'askSkill'),
               currentScore: _mgrAskSkill,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrAskSkill = v),
             ),
             const SizedBox(height: 8),
 
             _managerRatingTile(
-              title: 'A (Attitude - Tính kỷ luật, tinh thần trách nhiệm & Hợp tác)',
+              title: _criteriaTitleAt(5, 'A (Attitude - Tính kỷ luật, tinh thần trách nhiệm & Hợp tác)'),
+              selfScore: _selfScoreAt(5, 'askAttitude'),
               currentScore: _mgrAskAttitude,
+              readOnly: !isEditable,
               onChanged: (v) => setState(() => _mgrAskAttitude = v),
             ),
 
@@ -1168,30 +1393,35 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
               ),
               child: Column(
                 children: [
-                  const Text(
-                    'KẾT QUẢ DSS DỰ KIẾN',
-                    style: TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.5),
+                  Text(
+                    isEditable ? 'KẾT QUẢ DSS DỰ KIẾN (MỐC 3.0 / 4.0)' : 'KẾT QUẢ DSS ĐÃ GHI NHẬN',
+                    style: const TextStyle(color: Colors.white70, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.5),
                   ),
                   const SizedBox(height: 10),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceAround,
                     children: [
-                      _calcScoreBox('KPI (60%):', _allMgrCriteriaRated ? '${_calculatedMgrKpiScore.toStringAsFixed(2)} ⭐' : 'Chờ đủ ⭐'),
-                      _calcScoreBox('ASK (40%):', _allMgrCriteriaRated ? '${_calculatedMgrAskScore.toStringAsFixed(2)} ⭐' : 'Chờ đủ ⭐'),
-                      _calcScoreBox('TỔNG DSS:', _allMgrCriteriaRated ? '${_calculatedMgrCombinedScore.toStringAsFixed(2)} ⭐' : 'Chờ chấm', isBold: true),
+                      _calcScoreBox('KPI ($kpiPct%):', _allMgrCriteriaRated ? '${_calculatedMgrKpiScore.toStringAsFixed(2)} ⭐' : '--'),
+                      _calcScoreBox('ASK ($askPct%):', _allMgrCriteriaRated ? '${_calculatedMgrAskScore.toStringAsFixed(2)} ⭐' : '--'),
+                      _calcScoreBox('TỔNG DSS:', _allMgrCriteriaRated ? '${_calculatedMgrCombinedScore.toStringAsFixed(2)} ⭐' : '${item['diemQuanLyChot'] ?? '--'}', isBold: true),
                     ],
                   ),
                   const Divider(color: Colors.white24, height: 16),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      const Text('Dự kiến 9-Box: ', style: TextStyle(color: Colors.white70, fontSize: 12)),
-                      Text(
-                        _calculatedMgr9BoxClassification,
-                        style: TextStyle(
-                          color: _allMgrCriteriaRated ? Colors.amber : Colors.white60,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w800,
+                      const Text('Phân loại 9-Box: ', style: TextStyle(color: Colors.white70, fontSize: 12)),
+                      Flexible(
+                        child: Text(
+                          _allMgrCriteriaRated
+                              ? _calculatedMgr9BoxClassification
+                              : (item['viTri9Box'] ?? _calculatedMgr9BoxClassification).toString(),
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _allMgrCriteriaRated ? Colors.amber : Colors.white60,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w800,
+                          ),
                         ),
                       ),
                     ],
@@ -1202,7 +1432,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
 
             const SizedBox(height: 16),
 
-            // PHẦN 4: NHẬN XÉT CỦA TRƯỞNG PHÒNG
+            // PHẦN 4: NHẬN XÉT CỦA QUẢN LÝ
             Card(
               child: Padding(
                 padding: const EdgeInsets.all(16),
@@ -1213,15 +1443,19 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                       children: [
                         Icon(Icons.rate_review_outlined, color: AppTheme.primary, size: 18),
                         SizedBox(width: 8),
-                        Text('Nhận xét của Trưởng phòng', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                        Text('Nhận xét của Quản lý', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                       ],
                     ),
                     const SizedBox(height: 10),
                     TextField(
                       controller: _mgrCommentController,
+                      readOnly: !isEditable,
+                      enabled: isEditable,
                       maxLines: 3,
-                      decoration: const InputDecoration(
-                        hintText: 'Nhập nhận xét và đề xuất đào tạo',
+                      decoration: InputDecoration(
+                        hintText: isEditable
+                            ? 'Nhập nhận xét và đề xuất đào tạo'
+                            : 'Chưa có nhận xét của quản lý',
                       ),
                     ),
                   ],
@@ -1231,42 +1465,22 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
 
             const SizedBox(height: 20),
 
-            // Nút hành động Duyệt
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('ℹ️ Đã gửi yêu cầu chấm lại.'),
-                          duration: Duration(seconds: 2),
-                        ),
-                      );
-                      setState(() => _selectedSubordinate = null);
-                    },
-                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
-                    child: const Text('Trả lại'),
+            if (isEditable)
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: _isSubmittingReview ? null : _handleManagerApprove,
+                  icon: _isSubmittingReview
+                      ? const SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.check_circle_rounded, size: 18),
+                  label: const Text('Phê duyệt & Kích hoạt DSS'),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.success,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  flex: 2,
-                  child: ElevatedButton.icon(
-                    onPressed: _isSubmittingReview ? null : _handleManagerApprove,
-                    icon: _isSubmittingReview
-                        ? const SizedBox(height: 16, width: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                        : const Icon(Icons.check_circle_rounded, size: 18),
-                    label: const Text('Phê duyệt'),
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppTheme.success,
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+              ),
 
             const SizedBox(height: 24),
           ],
@@ -1294,9 +1508,14 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
 
   Widget _managerRatingTile({
     required String title,
+    required double? selfScore,
     required int? currentScore,
+    required bool readOnly,
     required ValueChanged<int> onChanged,
   }) {
+    final selfLabel = selfScore != null
+        ? 'NV tự chấm: ${selfScore.toStringAsFixed(1)} ⭐'
+        : 'NV chưa chấm';
     return Card(
       elevation: 1,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -1314,20 +1533,21 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                     style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, height: 1.3),
                   ),
                 ),
+                const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: AppTheme.secondary.withValues(alpha: 0.1),
+                    color: AppTheme.warning.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(8),
                   ),
-                  child: const Row(
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.lock_rounded, size: 10, color: AppTheme.secondary),
-                      SizedBox(width: 4),
+                      const Icon(Icons.visibility_outlined, size: 11, color: Color(0xFF92400E)),
+                      const SizedBox(width: 4),
                       Text(
-                        'Điểm NV: Bảo mật',
-                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: AppTheme.secondary),
+                        selfLabel,
+                        style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Color(0xFF92400E)),
                       ),
                     ],
                   ),
@@ -1337,9 +1557,9 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
             const SizedBox(height: 10),
             Row(
               children: [
-                const Text(
-                  'Quản lý chấm:',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary),
+                Text(
+                  readOnly ? 'Quản lý đã chốt:' : 'Quản lý chấm:',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textSecondary),
                 ),
                 const Spacer(),
                 Row(
@@ -1355,7 +1575,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                         color: isFilled ? Colors.amber : AppTheme.textMuted,
                         size: 26,
                       ),
-                      onPressed: () => onChanged(starVal),
+                      onPressed: readOnly ? null : () => onChanged(starVal),
                     );
                   }),
                 ),
@@ -1392,6 +1612,29 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (_isReadOnly) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEFF6FF),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFBFDBFE)),
+              ),
+              child: const Row(
+                children: [
+                  Icon(Icons.visibility_outlined, size: 18, color: AppTheme.primary),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Chế độ xem thử (Chỉ đọc) — Admin không thể nộp hoặc duyệt KPI.',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.primaryDark),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           Container(
             padding: const EdgeInsets.all(18),
             decoration: BoxDecoration(
@@ -1636,7 +1879,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
                     child: const Text('Đóng'),
                   ),
                 ),
-                if (!isHistory) ...[
+                if (!isHistory && !_isReadOnly) ...[
                   const SizedBox(width: 12),
                   Expanded(
                     child: ElevatedButton(
@@ -1712,7 +1955,7 @@ class _EvaluationScreenState extends State<EvaluationScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Chuyên cần IoT Wokwi (Khóa cứng 5.0 ⭐):', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                const Text('Điểm chuyên cần (Khóa cứng 5.0 ⭐):', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
                 const SizedBox(height: 2),
                 Text(
                   '$_iotDays ngày làm việc • Đi đúng giờ: $_iotRate% • Điểm: $_iotDisciplineScore / 5.0 ⭐',

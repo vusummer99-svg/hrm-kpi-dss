@@ -26,9 +26,45 @@ class ApiService {
   }
 
   String baseUrl = _getDefaultBaseUrl();
+  String? _authToken;
 
-  /// Bộ nhớ dùng chung toàn ứng dụng (Đồng bộ tức thời giữa Nhân viên nộp và Quản lý duyệt)
-  List<Map<String, dynamic>>? _cachedSubordinateEvaluations;
+  String? get authToken => _authToken;
+
+  void setAuthToken(String? token) {
+    final trimmed = token?.trim();
+    _authToken = (trimmed != null && trimmed.isNotEmpty) ? trimmed : null;
+  }
+
+  void clearAuthToken() {
+    _authToken = null;
+  }
+
+  Map<String, String> _authHeaders({bool json = false}) {
+    final headers = <String, String>{
+      'ngrok-skip-browser-warning': 'true',
+    };
+    if (json) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (_authToken != null && _authToken!.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $_authToken';
+    }
+    return headers;
+  }
+
+  bool _isAuthError(int statusCode) => statusCode == 401 || statusCode == 403;
+
+  Map<String, dynamic> _tryDecodeMap(List<int> bytes) {
+    try {
+      final decoded = jsonDecode(utf8.decode(bytes));
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return <String, dynamic>{};
+  }
+
+  /// Bộ nhớ đệm kết quả DSS trong phiên
   final Map<int, DssResult> _cachedDssResults = {};
 
   // Thời gian chờ tối đa cho request (5 giây)
@@ -47,7 +83,7 @@ class ApiService {
     final startTime = DateTime.now();
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/nhan-vien/danh-sach'))
+          .get(Uri.parse('$baseUrl/api/status'), headers: _authHeaders())
           .timeout(timeoutDuration);
       final latency = DateTime.now().difference(startTime).inMilliseconds;
       if (res.statusCode == 200) {
@@ -70,18 +106,33 @@ class ApiService {
     }
   }
 
+  /// Đăng xuất và thu hồi Bearer token ở Backend
+  Future<void> logout() async {
+    try {
+      if (_authToken != null && _authToken!.isNotEmpty) {
+        await http
+            .post(
+              Uri.parse('$baseUrl/api/auth/logout'),
+              headers: _authHeaders(json: true),
+            )
+            .timeout(const Duration(seconds: 3));
+      }
+    } catch (_) {}
+    clearAuthToken();
+    _cachedDssResults.clear();
+  }
+
   /// Đăng nhập tài khoản qua API Backend /api/auth/login
-  Future<Map<String, dynamic>> login(String username, String password, {String? quickRole}) async {
+  Future<Map<String, dynamic>> login(String username, String password) async {
     try {
       final body = jsonEncode({
         'username': username,
         'password': password,
-        if (quickRole != null && quickRole.isNotEmpty) 'quickRole': quickRole,
       });
 
       final res = await http.post(
         Uri.parse('$baseUrl/api/auth/login'),
-        headers: {'Content-Type': 'application/json'},
+        headers: {'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true'},
         body: body,
       ).timeout(timeoutDuration);
 
@@ -89,9 +140,18 @@ class ApiService {
         final Map<String, dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         final bool isOk = data['success'] == true || data['status'] == 'SUCCESS';
         if (isOk && data['user'] != null) {
+          setAuthToken(data['token']?.toString());
+          _cachedDssResults.clear();
           final uMap = Map<String, dynamic>.from(data['user'] as Map);
+          if (uMap['role'] == null && data['role'] != null) {
+            uMap['role'] = data['role'];
+          }
+          if (uMap['idVaiTro'] == null && data['idVaiTro'] != null) {
+            uMap['idVaiTro'] = data['idVaiTro'];
+          }
           return {
             'success': true,
+            'token': _authToken,
             'user': NhanVien.fromJson(uMap),
             'role': data['role'] ?? 'NHAN_VIEN',
             'roleName': data['roleName'] ?? 'Nhân Viên',
@@ -99,24 +159,29 @@ class ApiService {
           };
         }
       }
-      return {'success': false, 'message': 'Tài khoản hoặc mật khẩu không chính xác'};
+      final err = _tryDecodeMap(res.bodyBytes);
+      return {'success': false, 'message': err['message'] ?? 'Tài khoản hoặc mật khẩu không chính xác'};
     } catch (e) {
-      // Fallback offline nếu server chưa bật
-      return {'success': false, 'message': 'Không thể kết nối Backend ($baseUrl): $e'};
+      return {
+        'success': false,
+        'networkError': true,
+        'message': 'Không thể kết nối Backend ($baseUrl): $e',
+      };
     }
   }
 
-  /// Lấy danh sách toàn bộ nhân viên (50+ nhân sự)
+  /// Lấy danh sách nhân viên theo phạm vi phân quyền ở Backend
   Future<List<NhanVien>> getAllEmployees() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/nhan-vien/danh-sach'))
+          .get(Uri.parse('$baseUrl/api/nhan-vien/danh-sach'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
-        if (data.isNotEmpty) {
-          return data.map((item) => NhanVien.fromJson(item)).toList();
-        }
+        return data.map((item) => NhanVien.fromJson(item)).toList();
       }
       return _getMock50Employees();
     } catch (e) {
@@ -124,16 +189,38 @@ class ApiService {
     }
   }
 
+  /// Lấy thông tin chi tiết 1 nhân viên (dùng cho Hồ sơ cá nhân chỉ đọc, chống IDOR ở Backend)
+  Future<NhanVien?> getEmployeeById(int idNhanVien) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/api/nhan-vien/$idNhanVien'),
+            headers: _authHeaders(),
+          )
+          .timeout(timeoutDuration);
+      if (res.statusCode == 200) {
+        final Map<String, dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
+        return NhanVien.fromJson(data);
+      }
+      if (_isAuthError(res.statusCode) || res.statusCode == 404) {
+        return null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   /// Lấy kết quả DSS và phân loại 9-box của nhân viên
   Future<DssResult?> getDssResult(int idNhanVien) async {
-    // Nếu Quản lý vừa duyệt phiếu, ưu tiên trả về kết quả DSS cập nhật tức thời
     if (_cachedDssResults.containsKey(idNhanVien)) {
       return _cachedDssResults[idNhanVien];
     }
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/dss/nhan-vien/$idNhanVien'))
+          .get(Uri.parse('$baseUrl/api/dss/nhan-vien/$idNhanVien'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode) || res.statusCode == 404) {
+        return null;
+      }
       if (res.statusCode == 200) {
         final Map<String, dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return DssResult.fromJson(data);
@@ -144,12 +231,15 @@ class ApiService {
     }
   }
 
-  /// Lấy ma trận 9-Box toàn công ty (Dành cho Ban Giám Đốc)
+  /// Lấy ma trận 9-Box toàn công ty (Chỉ Ban Giám Đốc)
   Future<Map<String, dynamic>> getCompany9BoxMatrix() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/dss/matrix'))
+          .get(Uri.parse('$baseUrl/api/dss/matrix'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return {'totalAssessed': 0, 'matrix': <String, dynamic>{}, 'forbidden': true};
+      }
       if (res.statusCode == 200) {
         final Map<String, dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         if (data.containsKey('matrix') && data['totalAssessed'] != null) {
@@ -162,12 +252,124 @@ class ApiService {
     }
   }
 
+  /// Đọc cấu hình trọng số DSS động từ dbo.quy_tac_dss
+  Future<Map<String, dynamic>> getDssConfig() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/dss/config'), headers: _authHeaders())
+          .timeout(timeoutDuration);
+      if (res.statusCode == 200) {
+        return _tryDecodeMap(res.bodyBytes);
+      }
+      final err = _tryDecodeMap(res.bodyBytes);
+      return {
+        'success': false,
+        'message': err['message'] ?? 'Không thể tải cấu hình DSS (HTTP ${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'trongSoKpi': 0.60,
+        'trongSoAsk': 0.40,
+        'ratioOption': 0,
+        'congThuc': 'S = 0.60 * KPI + 0.40 * ASK',
+        'message': 'Không kết nối được Backend ($baseUrl): $e',
+      };
+    }
+  }
+
+  /// Ban Giám Đốc lưu trọng số KPI/ASK thật xuống bảng dbo.quy_tac_dss
+  Future<Map<String, dynamic>> updateDssConfig({
+    required double trongSoKpi,
+    required double trongSoAsk,
+    bool recalculateExisting = true,
+  }) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/dss/config'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({
+              'trongSoKpi': trongSoKpi,
+              'trongSoAsk': trongSoAsk,
+              'recalculateExisting': recalculateExisting,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      if (res.statusCode == 200) {
+        _cachedDssResults.clear();
+        data['success'] = true;
+        return data;
+      }
+      return {
+        'success': false,
+        'message': data['message'] ?? data['error'] ?? 'Lỗi lưu cấu hình DSS (HTTP ${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'message': 'Không thể kết nối Backend ($baseUrl): $e',
+      };
+    }
+  }
+
+  /// Ban Giám Đốc phê duyệt chốt cuối toàn bộ quyết sách DSS xuống SQL Server
+  Future<Map<String, dynamic>> approveAllDss({int? idKyDanhGia}) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/dss/duyet-toan-bo'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({
+              'idKyDanhGia': ?idKyDanhGia,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      final data = _tryDecodeMap(res.bodyBytes);
+      if (res.statusCode == 200) {
+        _cachedDssResults.clear();
+        data['success'] = true;
+        return data;
+      }
+      return {
+        'success': false,
+        'message': data['message'] ?? data['error'] ?? 'Không thể phê duyệt quyết sách (HTTP ${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'message': 'Không thể kết nối Backend ($baseUrl): $e',
+      };
+    }
+  }
+
+  /// Danh sách thiết bị chấm công IoT (Chỉ ADMIN / GIAM_DOC)
+  Future<List<Map<String, dynamic>>> getIotDevices() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/iot/devices'), headers: _authHeaders())
+          .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
+      if (res.statusCode == 200) {
+        final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
+        return data.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
   /// AI 1: Lấy dự báo nguy cơ nghỉ việc từ mô hình AI (Random Forest)
   Future<AiRisk?> getAiRisk(int idNhanVien) async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/ai/du-bao/nhan-vien/$idNhanVien'))
+          .get(Uri.parse('$baseUrl/api/ai/du-bao/nhan-vien/$idNhanVien'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode) || res.statusCode == 404) {
+        return null;
+      }
       if (res.statusCode == 200) {
         final Map<String, dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return AiRisk.fromJson(data);
@@ -178,12 +380,15 @@ class ApiService {
     }
   }
 
-  /// AI 1: Lấy toàn bộ danh sách dự báo rủi ro AI (Dành cho Ban Giám Đốc)
+  /// AI 1: Lấy danh sách dự báo rủi ro AI (GIAM_DOC: toàn công ty; TRUONG_PHONG: phòng ban)
   Future<List<Map<String, dynamic>>> getAllAiRisks() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/ai/du-bao/danh-sach'))
+          .get(Uri.parse('$baseUrl/api/ai/du-bao/danh-sach'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return data.map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -194,12 +399,42 @@ class ApiService {
     }
   }
 
+  /// AI 1: Kích hoạt quét & đồng bộ dự báo nghỉ việc toàn công ty (Chỉ GIAM_DOC)
+  Future<Map<String, dynamic>> syncAllAiTurnover() async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/ai/du-bao/dong-bo-toan-bo'),
+            headers: _authHeaders(json: true),
+          )
+          .timeout(const Duration(seconds: 25));
+      final data = _tryDecodeMap(res.bodyBytes);
+      if (res.statusCode == 200 && data['success'] != false) {
+        data['success'] = true;
+        data['message'] ??= 'Đã quét & đồng bộ dự báo nghỉ việc AI toàn công ty.';
+        return data;
+      }
+      return {
+        'success': false,
+        'message': data['message'] ?? data['error'] ?? 'Không thể quét AI (HTTP ${res.statusCode}).',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'message': 'Không thể kết nối Backend ($baseUrl): $e',
+      };
+    }
+  }
+
   /// AI 2: Gợi ý đào tạo cá nhân hóa theo Competency Gap (KNN)
   Future<Map<String, dynamic>> getTrainingRecommendations(int idNhanVien) async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/ai/training-recommendations/$idNhanVien'))
+          .get(Uri.parse('$baseUrl/api/ai/training-recommendations/$idNhanVien'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return {'idNhanVien': idNhanVien, 'recommendations': <dynamic>[], 'forbidden': true};
+      }
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
@@ -215,12 +450,15 @@ class ApiService {
     };
   }
 
-  /// AI 3: Phát hiện bất thường & Thiên vị trong chấm điểm (Isolation Forest)
+  /// AI 3: Phát hiện bất thường & Thiên vị trong chấm điểm (Isolation Forest — Chỉ GIAM_DOC)
   Future<List<Map<String, dynamic>>> getAnomalies() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/ai/anomalies'))
+          .get(Uri.parse('$baseUrl/api/ai/anomalies'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return data.map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -250,12 +488,15 @@ class ApiService {
     ];
   }
 
-  /// AI 4: Báo cáo phân tích cảm xúc phản hồi 360 & Tinh thần công ty (NLP)
+  /// AI 4: Báo cáo phân tích cảm xúc phản hồi 360 & Tinh thần công ty (NLP — Chỉ GIAM_DOC)
   Future<Map<String, dynamic>> getSentimentMoraleReport() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/ai/sentiment/report'))
+          .get(Uri.parse('$baseUrl/api/ai/sentiment/report'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return {'forbidden': true};
+      }
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
@@ -277,9 +518,20 @@ class ApiService {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/api/ai/sentiment/analyze'),
-        headers: {'Content-Type': 'application/json'},
+        headers: _authHeaders(json: true),
         body: jsonEncode({'noiDung': comment, 'hoTen': name}),
       ).timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        final err = _tryDecodeMap(res.bodyBytes);
+        return {
+          'forbidden': true,
+          'hoTen': name,
+          'noiDung': comment,
+          'sacThai': 'RESTRICTED',
+          'diemCamXuc': 0.0,
+          'danhGia': err['message'] ?? 'Bạn không có quyền sử dụng tính năng này.',
+        };
+      }
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
@@ -295,18 +547,23 @@ class ApiService {
     };
   }
 
-  /// Gửi câu hỏi tới Chatbot Trợ Lý AI Toàn Năng (Tích hợp 4 AI & DSS kèm RBAC)
-  Future<Map<String, dynamic>> sendChatMessage(String message, {int? idNhanVien, bool isExecutive = true}) async {
+  /// Gửi câu hỏi tới Chatbot Trợ Lý AI (Server tự suy quyền lãnh đạo từ Bearer token)
+  Future<Map<String, dynamic>> sendChatMessage(String message, {int? idNhanVien, bool isExecutive = false}) async {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/api/ai/chat'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({
-          'message': message,
-          'idNhanVien': idNhanVien,
-          'isExecutive': isExecutive,
-        }),
+        headers: _authHeaders(json: true),
+        body: jsonEncode({'message': message}),
       ).timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        final err = _tryDecodeMap(res.bodyBytes);
+        return {
+          'reply': err['message'] ?? 'Phiên đăng nhập đã hết hạn hoặc không có quyền truy cập.',
+          'modelType': 'SECURITY_RESTRICTED',
+          'modelName': 'Bảo mật phân quyền',
+          'suggestions': <String>[],
+        };
+      }
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
@@ -314,31 +571,115 @@ class ApiService {
     return _getFallbackChatReply(message, isExecutive: isExecutive);
   }
 
-  Map<String, dynamic> _getFallbackChatReply(String query, {bool isExecutive = true}) {
-    final clean = query.toLowerCase();
+  static String _normalizeVi(String input) {
+    var s = input.trim().toLowerCase();
+    const groups = <String, String>{
+      'a': 'àáạảãâầấậẩẫăằắặẳẵ',
+      'e': 'èéẹẻẽêềếệểễ',
+      'i': 'ìíịỉĩ',
+      'o': 'òóọỏõôồốộổỗơờớợởỡ',
+      'u': 'ùúụủũưừứựửữ',
+      'y': 'ỳýỵỷỹ',
+      'd': 'đ',
+    };
+    groups.forEach((base, chars) {
+      for (var i = 0; i < chars.length; i++) {
+        s = s.replaceAll(chars[i], base);
+      }
+    });
+    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
 
-    final isTurnover = clean.contains('nghỉ') || clean.contains('rời') || clean.contains('nguy cơ') || clean.contains('rủi ro') || clean.contains('turnover');
-    final isTraining = clean.contains('đào tạo') || clean.contains('khóa học') || clean.contains('kỹ năng') || clean.contains('năng lực') || clean.contains('knn');
-    final isAnomaly = clean.contains('thiên vị') || clean.contains('trù dập') || clean.contains('bất thường') || clean.contains('chênh lệch') || clean.contains('isolation');
-    final isSentiment = clean.contains('cảm xúc') || clean.contains('tâm tư') || clean.contains('tinh thần') || clean.contains('áp lực') || clean.contains('quá tải') || clean.contains('nlp');
-    final isNineBoxCoach = clean.contains('9-box') || clean.contains('9 box') || clean.contains('ngôi sao') || clean.contains('star') || clean.contains('thăng tiến') || clean.contains('lộ trình') || clean.contains('tăng lương');
-    final isKpiGuide = clean.contains('kpi') || clean.contains('đạt chuẩn') || clean.contains('tiêu chí') || clean.contains('tự đánh giá') || clean.contains('điểm số') || clean.contains('cải thiện') || clean.contains('chuẩn kpi') || clean.contains('hướng dẫn');
-    final isIotAttendance = clean.contains('chấm công') || clean.contains('iot') || clean.contains('chuyên cần') || clean.contains('giờ giấc') || clean.contains('wokwi') || clean.contains('esp32') || clean.contains('đi muộn') || clean.contains('kỷ luật') || clean.contains('quẹt thẻ');
-    final isOverview = clean.contains('tổng quan') || clean.contains('toàn công ty') || clean.contains('báo cáo') || clean.contains('tóm tắt');
+  static bool _hasAnyPhrase(String norm, List<String> phrases) {
+    return phrases.any((p) => norm.contains(p));
+  }
 
-    // RBAC: Chặn nhân viên xem rủi ro nghỉ việc & thiên vị của người khác / điều hành toàn công ty
-    if (!isExecutive && (isTurnover || isAnomaly || (isOverview && !isNineBoxCoach && !isKpiGuide && !isIotAttendance))) {
+  static bool _hasAnyWord(String norm, List<String> words) {
+    if (norm.isEmpty) return false;
+    final padded = ' ${norm.replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim()} ';
+    return words.any((w) => padded.contains(' $w '));
+  }
+
+  Map<String, dynamic> _getFallbackChatReply(String query, {bool isExecutive = false}) {
+    final norm = _normalizeVi(query);
+
+    final isGreeting = norm.isEmpty ||
+        _hasAnyPhrase(norm, [
+          'xin chao', 'chao ban', 'chao ad', 'chao bot', 'chao ai',
+          'ban la ai', 'ban lam duoc gi', 'giup toi', 'ho tro gi', 'co the hoi gi',
+        ]) ||
+        _hasAnyWord(norm, ['chao', 'hello', 'hi', 'hey', 'alo']);
+    final isThanks = _hasAnyPhrase(norm, ['cam on', 'thank', 'thanks']) ||
+        _hasAnyWord(norm, ['tks', 'ty']);
+    final isGoodbye = _hasAnyPhrase(norm, ['tam biet', 'hen gap lai', 'goodbye']) ||
+        _hasAnyWord(norm, ['bye']);
+
+    final isTurnover = _hasAnyPhrase(norm, [
+      'nghi viec', 'thoi viec', 'bo viec', 'roi bo', 'nguy co nghi', 'nguy co roi',
+      'rui ro nghi', 'rui ro nhan su', 'du bao nghi', 'du bao rui ro', 'ty le nghi',
+      'turnover', 'attrition', 'giu chan', 'random forest',
+    ]);
+    final isTraining = _hasAnyPhrase(norm, [
+      'dao tao', 'khoa hoc', 'ky nang', 'nang luc', 'khoang trong ask',
+      'lo hong', 'hoc tap', 'nang cao ask', 'boi duong', 'knn',
+    ]);
+    final isAnomaly = _hasAnyPhrase(norm, [
+      'thien vi', 'tru dap', 'bat thuong', 'chenh lech diem', 'lech diem',
+      'co do', 'red flag', 'isolation forest', 'isolation', 'phuc tra',
+      'khong cong bang', 'cong bang danh gia', 'cong bang trong danh gia',
+    ]);
+    final isSentiment = _hasAnyPhrase(norm, [
+      'cam xuc', 'tam tu', 'tinh than', 'hai long', 'ap luc', 'qua tai',
+      'stress', 'buc xuc', 'met moi', 'phan hoi 360', 'khao sat', 'nlp',
+    ]);
+    final isNineBoxCoach = _hasAnyPhrase(norm, [
+      '9-box', '9 box', 'nine box', 'ngoi sao', 'star performer', 'nhom star',
+      'nhom stars', 'thang tien', 'thang chuc', 'lo trinh', 'tang luong',
+      'bo nhiem', 'nhan tai', 'high potential',
+    ]);
+    final isKpiGuide = _hasAnyPhrase(norm, [
+      'kpi', 'ask', 'dss', 'dat chuan', 'tieu chi danh gia', 'tu danh gia',
+      'cach tinh diem', 'cong thuc danh gia', 'diem tong hop', 'cai thien diem',
+      'hieu suat', 'xep loai', 'chuan kpi', 'huong dan kpi',
+    ]);
+    final isAttendance = _hasAnyPhrase(norm, [
+      'cham cong', 'may cham cong', 'chuyen can', 'gio giac', 'gio lam viec',
+      'di muon', 'di tre', 'check-in', 'check in', 'check-out', 'check out',
+      'ky luat', 'quet the', 'nghi phep', 'nghi khong phep', 'iot', 'wokwi', 'esp32',
+    ]);
+    final isOverview = _hasAnyPhrase(norm, [
+      'tong quan', 'toan cong ty', 'tinh hinh cong ty', 'tinh hinh nhan su',
+      'bao cao dieu hanh', 'bao cao tong quan', 'bao cao nhan su',
+      'tom tat dieu hanh', 'tom tat tinh hinh', 'quy mo nhan su',
+      'bao nhieu nhan vien', 'tong so nhan vien',
+    ]);
+
+    const execSuggestions = [
+      'Ai có nguy cơ nghỉ việc cao nhất?',
+      'Gợi ý khóa học cho nhân viên',
+      'Kiểm tra thiên vị / trù dập điểm',
+      'Đánh giá cảm xúc & sức khỏe tinh thần',
+      'Tóm tắt tình hình công ty hôm nay',
+    ];
+    const empSuggestions = [
+      'Gợi ý khóa đào tạo cho tôi',
+      'Hướng dẫn cách đạt chuẩn KPI',
+      'Quy định chấm công',
+      'Bí quyết đạt nhóm Ngôi Sao 9-Box',
+    ];
+
+    // RBAC: Chặn non-executive xem rủi ro nghỉ việc, thiên vị, cảm xúc 360° & điều hành toàn công ty
+    if (!isExecutive && (isTurnover || isAnomaly || isSentiment || (isOverview && !isNineBoxCoach && !isKpiGuide && !isAttendance))) {
       return {
-        'reply': '🔒 Thông tin về **Dự báo rủi ro nghỉ việc**, **Kiểm tra thiên vị đánh giá** và **Báo cáo điều hành toàn công ty** thuộc phạm vi bảo mật của **Ban Giám Đốc (BOD) & Quản Lý Cấp Cao**.\n\n'
-            'Bạn có thể tra cứu và hỏi tôi về các nội dung cá nhân:\n'
-            '• 🎓 **Lộ trình đào tạo:** Khóa học phù hợp để nâng cao kỹ năng và chuẩn bị thăng tiến.\n'
-            '• 📝 **Tư vấn KPI:** Hướng dẫn tối ưu hóa hiệu suất và hoàn thành mục tiêu tháng.\n'
-            '• ⏱️ **Quy định chấm công IoT:** Giải đáp giờ giấc làm việc và cách tính điểm chuyên cần.\n'
-            '• ⭐ **Lộ trình 9-Box:** Bí quyết phấn đấu đạt nhóm Ngôi Sao Nòng Cốt để tăng lương và thăng chức.\n\n'
-            '👉 Hãy chọn một trong các gợi ý bên dưới để tra cứu nhé!',
+        'reply': '🔒 Thông tin về **Dự báo rủi ro nghỉ việc**, **Kiểm tra thiên vị đánh giá**, **Phân tích cảm xúc 360°** và **Báo cáo điều hành toàn công ty** thuộc phạm vi bảo mật của **Ban Giám Đốc (BOD)**.\n\n'
+            'Bạn có thể tra cứu các nội dung cá nhân sau:\n'
+            '• 🎓 **Lộ trình đào tạo:** Khóa học phù hợp để nâng cao kỹ năng.\n'
+            '• 📝 **Tư vấn KPI:** Hướng dẫn đánh giá và hoàn thành mục tiêu.\n'
+            '• ⏱️ **Quy định chấm công:** Giờ giấc làm việc và điểm chuyên cần.\n'
+            '• ⭐ **Lộ trình 9-Box:** Bí quyết đạt nhóm Ngôi Sao Nòng Cốt.',
         'modelType': 'SECURITY_RESTRICTED',
-        'modelName': 'Bảo Mật Phân Quyền',
-        'suggestions': ['🎓 Gợi ý khóa đào tạo cho tôi', '📝 Hướng dẫn cách đạt chuẩn KPI', '⏱️ Quy định chấm công IoT', '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box']
+        'modelName': 'Bảo mật phân quyền',
+        'suggestions': empSuggestions,
       };
     }
 
@@ -347,196 +688,198 @@ class ApiService {
         'reply': '🎯 **Dự báo nguy cơ nghỉ việc nhân sự:**\n\n'
             'Hệ thống ghi nhận 3 nhân sự thuộc nhóm nguy cơ rời bỏ cao (Cảnh báo Đỏ):\n\n'
             '1. **Nguyễn Thị Mai** (Nguy cơ: 85.0%)\n   • Nguyên nhân: Quá tải làm thêm giờ, 3 năm chưa thăng tiến.\n   • Đề xuất: Phỏng vấn 1-on-1, rà soát điều chỉnh lộ trình thăng tiến.\n\n'
-            '2. **Đặng Văn Long** (Nguy cơ: 78.2%)\n   • Nguyên nhân: Quãng đường xa (28km).\n   • Đề xuất: Cân nhắc hỗ trợ phụ cấp đi lại hoặc chế độ làm việc linh hoạt.\n\n'
-            '💡 **Hành động đề xuất:** Ban Giám Đốc nên sắp xếp trao đổi trực tiếp trong tuần này để kịp thời giữ chân.',
+            '2. **Đặng Văn Long** (Nguy cơ: 78.2%)\n   • Nguyên nhân: Quãng đường xa (28km).\n   • Đề xuất: Cân nhắc hỗ trợ phụ cấp đi lại hoặc làm việc linh hoạt.',
         'modelType': 'TURNOVER',
-        'modelName': 'Dự Báo Nghỉ Việc',
-        'suggestions': ['🎓 Gợi ý khóa học cho nhân viên', '🚩 Soi thiên vị chấm điểm', '📊 Tóm tắt điều hành']
+        'modelName': 'Dự báo nghỉ việc',
+        'suggestions': ['Gợi ý khóa học cho nhân viên', 'Kiểm tra thiên vị chấm điểm', 'Tóm tắt điều hành'],
       };
     } else if (isTraining) {
       return {
         'reply': '🎓 **Khóa đào tạo đề xuất cho bạn:**\n\n'
-            '• **Khoảng trống năng lực (ASK):** Cần củng cố thêm `1.8 điểm` (Kỹ năng chuyên môn & Kỹ năng mềm)\n'
-            '• **Khuyến nghị định hướng:** Hoàn thành các khóa học thực hành chuyên sâu và rèn luyện kỹ năng giao tiếp.\n\n'
+            '• **Khoảng trống năng lực (ASK):** Cần củng cố thêm `1.8 điểm` (Kỹ năng chuyên môn & Kỹ năng mềm)\n\n'
             '**Top khóa học phù hợp nhất:**\n'
-            '1. 📘 **Kỹ năng Lập trình Thực chiến & Tối ưu SQL** (Phù hợp: `94.5%`) - 40 giờ\n   • Lý do: Bù đắp lỗ hổng kỹ năng truy vấn dữ liệu theo chuẩn ASK.\n\n'
-            '2. 📗 **Nghệ thuật Giao tiếp & Thuyết trình Thuyết phục** (Phù hợp: `89.2%`) - 24 giờ\n   • Lý do: Nâng cao năng lực làm việc nhóm và truyền đạt ý tưởng.\n\n'
-            '3. 📙 **Tư duy Sở hữu & Quản trị Mục tiêu OKR/KPI** (Phù hợp: `82.0%`) - 16 giờ\n   • Lý do: Tối ưu phương pháp lập kế hoạch và bám sát mục tiêu tháng.',
+            '1. 📘 **Kỹ năng Lập trình Thực chiến & Tối ưu SQL** (Phù hợp: `94.5%`) - 40 giờ\n'
+            '2. 📗 **Nghệ thuật Giao tiếp & Thuyết trình Thuyết phục** (Phù hợp: `89.2%`) - 24 giờ\n'
+            '3. 📙 **Tư duy Sở hữu & Quản trị Mục tiêu OKR/KPI** (Phù hợp: `82.0%`) - 16 giờ',
         'modelType': 'TRAINING',
-        'modelName': 'Gợi Ý Đào Tạo',
-        'suggestions': ['🎯 Ai có nguy cơ nghỉ việc?', '🚩 Soi thiên vị chấm điểm', '💬 Đo sức khỏe tinh thần']
+        'modelName': 'Gợi ý đào tạo',
+        'suggestions': isExecutive
+            ? ['Ai có nguy cơ nghỉ việc cao nhất?', 'Kiểm tra thiên vị chấm điểm', 'Đánh giá cảm xúc & sức khỏe tinh thần']
+            : ['Hướng dẫn cách đạt chuẩn KPI', 'Quy định chấm công', 'Bí quyết đạt nhóm Ngôi Sao 9-Box'],
       };
     } else if (isAnomaly) {
       return {
         'reply': '🚩 **Cảnh báo bất thường & chênh lệch điểm đánh giá:**\n\n'
-            'Hệ thống đã rà soát độ lệch giữa **KPI định lượng thực tế** và **Điểm năng lực Quản lý chấm**:\n\n'
-            '1. 🚨 **Lê Minh Chiến** (Phòng Kinh Doanh)\n   • Hiện tượng: Lệch điểm quá cao (+44đ: KPI thực tế 52đ nhưng quản lý chấm 4.8/5.0 sao - Dấu hiệu thiên vị).\n   • Người đánh giá: Trưởng phòng KD.\n\n'
-            '2. 🚨 **Lương Hoàng Phúc** (Phòng Kỹ Thuật)\n   • Hiện tượng: Lệch điểm quá thấp (-48.5đ: KPI thực tế 92.5đ nhưng quản lý chỉ chấm 2.2 sao - Dấu hiệu trù dập/khắt khe quá mức).\n   • Người đánh giá: Trưởng phòng KT.\n\n'
-            '⚖️ **Hành động đề xuất:** Hội đồng đánh giá nên phúc tra độc lập các trường hợp Cờ Đỏ để bảo đảm tính khách quan và công bằng.',
+            '1. 🚨 **Lê Minh Chiến** (Phòng Kinh Doanh) — Lệch +44đ (KPI 52đ, quản lý chấm 4.8/5.0 sao - dấu hiệu thiên vị).\n'
+            '2. 🚨 **Lương Hoàng Phúc** (Phòng Kỹ Thuật) — Lệch -48.5đ (KPI 92.5đ, quản lý chấm 2.2/5.0 sao - dấu hiệu trù dập).\n\n'
+            '⚖️ **Đề xuất:** Hội đồng đánh giá nên phúc tra độc lập 2 trường hợp Cờ Đỏ này.',
         'modelType': 'ANOMALY',
-        'modelName': 'Kiểm Tra Thiên Vị',
-        'suggestions': ['🎯 Xem nguy cơ nghỉ việc', '🎓 Gợi ý khóa học', '📊 Báo cáo tổng quan']
+        'modelName': 'Kiểm tra thiên vị',
+        'suggestions': ['Ai có nguy cơ nghỉ việc cao nhất?', 'Gợi ý khóa học cho nhân viên', 'Báo cáo tổng quan'],
       };
     } else if (isSentiment) {
       return {
         'reply': '💬 **Đánh giá sức khỏe tinh thần & cảm xúc nhân sự:**\n\n'
             '📊 **Chỉ số chung toàn doanh nghiệp:** `78.5/100` (Mức TỐT)\n'
             '• Tỷ lệ phản hồi: `68.8%` Tích cực | `18.7%` Trung tính | `12.5%` Áp lực\n'
-            '• Kết luận chung: Tập thể đoàn kết và gắn bó; có một số phản hồi về áp lực tiến độ dự án, HR nên theo dõi thêm.',
+            '• Kết luận: Tập thể gắn kết tốt; cần theo dõi thêm một số phản hồi về áp lực tiến độ dự án.',
         'modelType': 'SENTIMENT',
-        'modelName': 'Sức Khỏe Tinh Thần',
-        'suggestions': ['🎯 Ai nguy cơ nghỉ việc vì áp lực?', '🎓 Khóa học giảm stress', '📊 Tóm tắt điều hành']
+        'modelName': 'Sức khỏe tinh thần',
+        'suggestions': isExecutive
+            ? ['Ai có nguy cơ nghỉ việc cao nhất?', 'Gợi ý khóa học cho nhân viên', 'Tóm tắt điều hành']
+            : empSuggestions,
       };
     } else if (isNineBoxCoach) {
       if (isExecutive) {
         return {
           'reply': '⭐ **Phân bổ nhân tài theo Ma trận 9-Box toàn công ty:**\n\n'
-              'Dựa trên kết quả KPI và Đánh giá Năng lực ASK của 50+ nhân sự:\n\n'
-              '• 🌟 **Ngôi Sao Nòng Cốt (Stars - 12%):** 6 nhân sự xuất sắc toàn diện. Đề xuất: Quy hoạch bổ nhiệm cán bộ nguồn, thưởng giữ chân và tăng lương định kỳ.\n'
-              '• 🚀 **Tiềm Năng Phát Triển (High Potentials - 30%):** 15 nhân sự có tiềm năng bứt phá cao. Đề xuất: Cử tham gia các dự án đổi mới sáng tạo và đào tạo nâng cao.\n'
-              '• 💼 **Lực Lượng Nòng Cốt (Core Players - 44%):** 22 nhân sự hoàn thành tốt nhiệm vụ được giao, tính kỷ luật chuyên cần cao.\n'
-              '• ⚠️ **Cần Hỗ Trợ (Underperformers - 14%):** 7 nhân sự có khoảng trống năng lực lớn hoặc vi phạm kỷ luật chấm công. Đề xuất: Kèm cặp 1-1 và đào tạo lại (PIP).\n\n'
-              '💡 Chi tiết từng nhân sự có tại Tab Báo Cáo DSS.',
+              '• 🌟 **Ngôi Sao Nòng Cốt (Stars - 12%):** 6 nhân sự xuất sắc toàn diện.\n'
+              '• 🚀 **Tiềm Năng Phát Triển (High Potentials - 30%):** 15 nhân sự tiềm năng bứt phá.\n'
+              '• 💼 **Lực Lượng Nòng Cốt (Core Players - 44%):** 22 nhân sự hoàn thành tốt nhiệm vụ.\n'
+              '• ⚠️ **Cần Hỗ Trợ (Underperformers - 14%):** 7 nhân sự cần kèm cặp và đào tạo thêm (PIP).',
           'modelType': 'NINE_BOX',
-          'modelName': 'Quản Trị 9-Box',
-          'suggestions': ['🎯 Ai nguy cơ nghỉ việc trong nhóm Stars?', '🎓 Kế hoạch đào tạo nâng cao ASK', '📊 Tóm tắt điều hành']
-        };
-      } else {
-        return {
-          'reply': '⭐ **Cách để đạt nhóm Ngôi Sao Nòng Cốt (Star Performer):**\n\n'
-              'Ma trận 9-Box đánh giá dựa trên **2 yếu tố cốt lõi**:\n'
-              '• **Hiệu suất công việc:** Điểm KPI định lượng và kết quả hoàn thành nhiệm vụ thực tế.\n'
-              '• **Tiềm năng phát triển:** Năng lực ASK (Thái độ, Kỹ năng, Kiến thức) và tinh thần chủ động sáng tạo.\n\n'
-              '🎯 **3 Bước chiến lược để lọt vào ô Ngôi Sao:**\n'
-              '• **Bước 1: Giữ vững điểm KPI >= 85 điểm:** Luôn bàn giao công việc đúng hạn cam kết, tối ưu hóa chất lượng đầu ra.\n'
-              '• **Bước 2: Nâng cấp năng lực ASK:** Tích cực hoàn thành các khóa đào tạo gợi ý để đạt điểm năng lực tối đa từ Quản lý trực tiếp.\n'
-              '• **Bước 3: Chuyên cần tuyệt đối:** Đi làm đúng giờ, giữ tỷ lệ chuyên cần trên 95% để bảo toàn trọn vẹn 5.0 điểm kỷ luật.\n\n'
-              '🏆 **Quyền lợi khi đạt Ngôi Sao:** Được ưu tiên đề bạt vị trí Trưởng nhóm / Quản lý, tăng lương trước thời hạn và nhận mức thưởng KPI cao nhất kỳ!',
-          'modelType': 'NINE_BOX',
-          'modelName': 'Lộ Trình 9-Box',
-          'suggestions': ['🎓 Gợi ý khóa đào tạo cho tôi', '📝 Hướng dẫn cách đạt chuẩn KPI', '⏱️ Quy định chấm công IoT']
+          'modelName': 'Quản trị 9-Box',
+          'suggestions': ['Ai có nguy cơ nghỉ việc cao nhất?', 'Gợi ý khóa học cho nhân viên', 'Tóm tắt điều hành'],
         };
       }
+      return {
+        'reply': '⭐ **Cách đạt nhóm Ngôi Sao Nòng Cốt (9-Box):**\n\n'
+            '• **Bước 1:** Duy trì điểm KPI >= 85 điểm, bàn giao đúng hạn.\n'
+            '• **Bước 2:** Hoàn thành các khóa đào tạo gợi ý để nâng điểm năng lực ASK.\n'
+            '• **Bước 3:** Đi làm đúng giờ qua **Máy chấm công** (chuyên cần > 95% để giữ 5.0 điểm kỷ luật).',
+        'modelType': 'NINE_BOX',
+        'modelName': 'Lộ trình 9-Box',
+        'suggestions': empSuggestions,
+      };
     } else if (isKpiGuide) {
       return {
-        'reply': '📝 **Hướng dẫn đạt chuẩn điểm KPI:**\n\n'
-            'Kết quả đánh giá định kỳ gồm 3 phần cấu thành:\n\n'
-            '1. 🎯 **KPI Định Lượng (Trọng số 40 - 50%):**\n'
-            '   • Đo lường tỷ lệ hoàn thành nhiệm vụ, tiến độ dự án, doanh số hoặc SLA được giao.\n'
-            '   • Hãy cập nhật tiến độ đều đặn và báo cáo vướng mắc sớm cho Quản lý.\n\n'
-            '2. 🧠 **Năng Lực ASK do Quản lý chấm (Trọng số 30%):**\n'
-            '   • **A (Thái độ):** Trách nhiệm, chủ động, tinh thần hợp tác đội ngũ và kỷ luật văn hóa.\n'
-            '   • **S (Kỹ năng):** Tay nghề chuyên môn thực tế, giải quyết vấn đề và giao tiếp hiệu quả.\n'
-            '   • **K (Kiến thức):** Am hiểu quy trình nghiệp vụ và nắm bắt công nghệ mới.\n\n'
-            '3. ⏱️ **Kỷ Luật Chuyên Cần IoT (Trọng số 20 - 30%):**\n'
-            '   • Tự động đồng bộ từ máy chấm công (Thang điểm 5.0, khóa cứng chống can thiệp thủ công).\n\n'
-            '💡 **Mẹo:** Tự đánh giá trung thực kèm kết quả và minh chứng cụ thể để Quản lý duyệt nhanh!',
+        'reply': '📝 **Hướng dẫn đạt chuẩn KPI & công thức DSS:**\n\n'
+            'Công thức tổng hợp: `S = 0.6 * KPI + 0.4 * ASK`\n\n'
+            '1. 🎯 **Hiệu suất KPI (60%):** Mức độ hoàn thành mục tiêu, tiến độ dự án và điểm chuyên cần khóa cứng từ **Máy chấm công**.\n'
+            '2. 🧠 **Năng lực ASK (40%):** Thái độ (A), Kỹ năng (S) và Kiến thức (K) do Quản lý thẩm định.',
         'modelType': 'KPI_GUIDE',
-        'modelName': 'Tư Vấn KPI',
-        'suggestions': ['🎓 Gợi ý khóa đào tạo cho tôi', '⏱️ Quy định chấm công IoT', '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box']
+        'modelName': 'Tư vấn KPI',
+        'suggestions': empSuggestions,
       };
-    } else if (isIotAttendance) {
+    } else if (isAttendance) {
       return {
         'reply': '⏱️ **Quy định chấm công & tính điểm chuyên cần:**\n\n'
-            '1. ⏰ **Khung giờ làm việc:**\n'
-            '   • **Ca sáng:** Check-in trước 08:30 (Đúng giờ: `ON_TIME`). Sau 08:30 tính đi muộn (`LATE`).\n'
-            '   • **Ca chiều:** Check-out sau 17:30.\n\n'
-            '2. 📊 **Cách tính điểm chuyên cần KPI:**\n'
-            '   • Điểm khởi tạo: `5.0 / 5.0 điểm`.\n'
-            '   • Đi muộn: Trừ `0.2 điểm / lần`.\n'
-            '   • Nghỉ có phép: Giữ nguyên tỷ lệ, không trừ điểm chuyên cần.\n'
-            '   • Nghỉ không phép: Trừ `1.0 điểm / ngày`.\n\n'
-            '3. 🔒 **Tính minh bạch:**\n'
-            '   • Dữ liệu chấm công đồng bộ tự động vào hồ sơ KPI và được khóa cứng chống gian lận hoặc can thiệp thủ công.\n\n'
-            '👉 Bạn có thể trải nghiệm chấm công thử tại mục **Trạm IoT Chấm Công Ảo** trong Menu!',
-        'modelType': 'IOT_GUIDE',
-        'modelName': 'Chấm Công IoT',
-        'suggestions': ['📝 Hướng dẫn cách đạt chuẩn KPI', '🎓 Gợi ý khóa đào tạo cho tôi', '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box']
+            '• **Ca sáng:** Check-in trước 08:00 (đúng giờ). Sau 08:00 tính đi muộn.\n'
+            '• **Ca chiều:** Check-out sau 17:30.\n'
+            '• **Cách tính điểm:** Khởi tạo `5.0 / 5.0` — đi muộn trừ `0.2đ/lần`, nghỉ có phép không trừ, nghỉ không phép trừ `1.0đ/ngày`.\n'
+            '• Dữ liệu từ **Máy chấm công** đồng bộ tự động vào hồ sơ KPI và khóa cứng chống chỉnh sửa thủ công.',
+        'modelType': 'ATTENDANCE_GUIDE',
+        'modelName': 'Máy chấm công',
+        'suggestions': empSuggestions,
       };
     } else if (isOverview) {
       return {
-        'reply': '📊 **Tóm tắt tình hình nhân sự toàn công ty hôm nay:**\n\n'
+        'reply': '📊 **Tóm tắt tình hình nhân sự toàn công ty:**\n\n'
             '1. 👥 **Quy mô:** 50+ nhân viên đang hoạt động.\n'
-            '2. 🎯 **Nguy cơ nghỉ việc:** Phát hiện 3 nhân sự nhóm nguy cơ rời bỏ cao (cần phỏng vấn giữ chân).\n'
-            '3. 🎓 **Kế hoạch đào tạo:** Đang đề xuất các khóa học nâng cao chuyên môn và kỹ năng mềm cho đội ngũ.\n'
-            '4. 🚩 **Đánh giá bất thường:** Phát hiện 2 trường hợp cờ đỏ chênh lệch điểm cần phúc thẩm.\n'
-            '5. 💬 **Sức khỏe tinh thần:** Đạt `78.5/100` điểm (ổn định, gắn kết tốt).\n'
-            '6. ⭐ **Nhân tài 9-Box:** Có 6 Ngôi sao nòng cốt sẵn sàng quy hoạch bổ nhiệm và tăng lương.\n\n'
-            '⚡ Bạn có thể bấm vào các gợi ý bên dưới để tra cứu chi tiết từng nội dung!',
+            '2. 🎯 **Nguy cơ nghỉ việc:** 3 nhân sự cảnh báo đỏ cần phỏng vấn giữ chân.\n'
+            '3. 🎓 **Đào tạo:** Đề xuất khóa học nâng cao chuyên môn & kỹ năng mềm.\n'
+            '4. 🚩 **Đánh giá bất thường:** 2 trường hợp cờ đỏ cần phúc tra.\n'
+            '5. 💬 **Sức khỏe tinh thần:** `78.5/100` điểm.\n'
+            '6. ⭐ **Nhân tài 9-Box:** 6 Ngôi sao nòng cốt sẵn sàng quy hoạch.',
         'modelType': 'OVERVIEW',
-        'modelName': 'Báo Cáo Tổng Quan',
-        'suggestions': ['🎯 Chi tiết nguy cơ nghỉ việc', '🚩 Xem cờ đỏ bất thường', '🎓 Gợi ý khóa đào tạo']
+        'modelName': 'Báo cáo tổng quan',
+        'suggestions': ['Ai có nguy cơ nghỉ việc cao nhất?', 'Xem cờ đỏ bất thường', 'Gợi ý khóa học cho nhân viên'],
+      };
+    } else if (isThanks) {
+      return {
+        'reply': 'Không có gì! Rất vui được hỗ trợ bạn. Nếu cần tra cứu thêm về nhân sự, KPI, đào tạo hoặc chấm công, hãy nhắn cho tôi nhé.',
+        'modelType': 'SMALLTALK',
+        'modelName': 'Trợ lý AI HRM',
+        'suggestions': isExecutive ? execSuggestions.take(3).toList() : empSuggestions.take(3).toList(),
+      };
+    } else if (isGoodbye) {
+      return {
+        'reply': 'Tạm biệt bạn! Chúc bạn một ngày làm việc hiệu quả.',
+        'modelType': 'SMALLTALK',
+        'modelName': 'Trợ lý AI HRM',
+        'suggestions': <String>[],
+      };
+    } else if (isGreeting) {
+      return {
+        'reply': isExecutive
+            ? 'Xin chào! Tôi là **Trợ lý AI HRM KPI DSS**. Tôi có thể hỗ trợ:\n\n'
+                '• 🎯 Dự báo nguy cơ nghỉ việc\n'
+                '• 🎓 Gợi ý khóa học & đào tạo\n'
+                '• 🚩 Kiểm tra thiên vị chấm điểm\n'
+                '• 💬 Đánh giá sức khỏe tinh thần\n'
+                '• 📊 Báo cáo tổng quan, 9-Box, KPI & Máy chấm công'
+            : 'Xin chào! Tôi là **Trợ lý AI HRM KPI DSS**. Tôi có thể hỗ trợ:\n\n'
+                '• 🎓 Gợi ý khóa đào tạo kỹ năng\n'
+                '• 📝 Hướng dẫn đạt chuẩn KPI & DSS\n'
+                '• ⏱️ Quy định máy chấm công & chuyên cần\n'
+                '• ⭐ Lộ trình đạt nhóm Ngôi Sao 9-Box',
+        'modelType': isExecutive ? 'GENERAL' : 'EMPLOYEE_GENERAL',
+        'modelName': isExecutive ? 'Trợ lý điều hành' : 'Trợ lý AI cá nhân',
+        'suggestions': isExecutive ? execSuggestions : empSuggestions,
       };
     } else {
-      if (isExecutive) {
-        return {
-          'reply': 'Xin chào! Tôi có thể hỗ trợ bạn tra cứu nhanh:\n\n'
-              '• 🎯 **Dự báo nguy cơ nghỉ việc:** Phát hiện nhân sự có nguy cơ rời bỏ để kịp thời giữ chân.\n'
-              '• 🎓 **Kế hoạch đào tạo:** Đề xuất khóa học nâng cao kỹ năng cho đội ngũ.\n'
-              '• 🚩 **Kiểm tra thiên vị:** Phát hiện các trường hợp chênh lệch điểm đánh giá bất thường.\n'
-              '• 💬 **Sức khỏe tinh thần:** Đo lường cảm xúc & mức độ hài lòng của nhân sự.\n'
-              '• 📊 **Báo cáo tổng quan:** Tóm tắt tình hình nhân sự toàn công ty hôm nay.\n\n'
-              'Bạn có thể đặt câu hỏi hoặc chọn nhanh một gợi ý bên dưới: 👇',
-          'modelType': 'GENERAL',
-          'modelName': 'Trợ Lý Điều Hành',
-          'suggestions': [
-            '🎯 Ai có nguy cơ nghỉ việc cao nhất?',
-            '🎓 Gợi ý khóa học cho nhân viên',
-            '🚩 Kiểm tra thiên vị / trù dập điểm',
-            '💬 Đánh giá cảm xúc & sức khỏe tinh thần',
-            '📊 Tóm tắt tình hình công ty hôm nay'
-          ]
-        };
-      } else {
-        return {
-          'reply': 'Xin chào! Tôi sẵn sàng đồng hành hỗ trợ bạn phát triển sự nghiệp:\n\n'
-              '• 🎓 **Gợi ý đào tạo:** Khóa học thực tế bù đắp kỹ năng chuyên môn & kỹ năng mềm.\n'
-              '• 📝 **Tư vấn KPI:** Hướng dẫn cách thức tự đánh giá và hoàn thành mục tiêu tháng.\n'
-              '• ⏱️ **Chấm công IoT:** Quy định giờ giấc và cách tính điểm chuyên cần tự động.\n'
-              '• ⭐ **Lộ trình thăng tiến:** Bí quyết phấn đấu đạt nhóm Ngôi Sao để tăng lương và thăng chức.\n\n'
-              'Bạn hãy chọn một trong các gợi ý bên dưới hoặc đặt câu hỏi tự nhiên nhé! 👇',
-          'modelType': 'EMPLOYEE_GENERAL',
-          'modelName': 'Trợ Lý Kỹ Năng & KPI',
-          'suggestions': [
-            '🎓 Gợi ý khóa đào tạo cho tôi',
-            '📝 Hướng dẫn cách đạt chuẩn KPI',
-            '⏱️ Quy định chấm công IoT',
-            '⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box'
-          ]
-        };
-      }
+      final raw = query.trim();
+      final shortQ = (raw.length > 60 ? '${raw.substring(0, 60)}...' : raw)
+          .replaceAll('**', '')
+          .replaceAll('`', '');
+      return {
+        'reply': 'Xin lỗi, tôi chưa nhận biết hoặc không thể trả lời câu hỏi **"$shortQ"**.\n\n'
+            'Nội dung này nằm ngoài phạm vi dữ liệu hiện có của hệ thống **HRM KPI DSS**.\n\n'
+            '${isExecutive ? 'Tôi chỉ hỗ trợ các chủ đề: **dự báo nghỉ việc, gợi ý đào tạo, kiểm tra thiên vị, cảm xúc nhân sự, Ma trận 9-Box, KPI/DSS, máy chấm công** và **tổng quan công ty**.' : 'Tôi chỉ hỗ trợ các chủ đề: **gợi ý đào tạo, hướng dẫn KPI/ASK, quy định máy chấm công** và **lộ trình 9-Box**.'}',
+        'modelType': 'UNKNOWN',
+        'modelName': 'Ngoài phạm vi hỗ trợ',
+        'suggestions': isExecutive ? execSuggestions : empSuggestions,
+      };
     }
   }
 
-  /// IoT: Gửi lệnh chấm công từ trạm ảo / app mobile
-  Future<Map<String, dynamic>> submitIotAttendance(String maNhanVien) async {
+  /// Máy chấm công: Gửi lệnh chấm công cá nhân từ app mobile
+  Future<Map<String, dynamic>> submitIotAttendance(
+    String maNhanVien, {
+    String? hoTen,
+  }) async {
     try {
       final res = await http.post(
         Uri.parse('$baseUrl/api/iot/attendance'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'maNhanVien': maNhanVien, 'deviceId': 'APP_MOBILE_SIM'}),
+        headers: _authHeaders(json: true),
+        body: jsonEncode({
+          'employeeCode': maNhanVien,
+          'deviceId': 'APP_MOBILE',
+        }),
       ).timeout(timeoutDuration);
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
-    } catch (_) {}
+      if (res.statusCode >= 400) {
+        final err = _tryDecodeMap(res.bodyBytes);
+        return {
+          'success': false,
+          'forbidden': _isAuthError(res.statusCode),
+          'message': err['message'] ?? err['error'] ?? 'Chấm công bị từ chối (HTTP ${res.statusCode}).',
+        };
+      }
+    } catch (e) {
+      return {
+        'success': false,
+        'offline': true,
+        'message': 'Không thể kết nối tới máy chấm công ($baseUrl). Vui lòng kiểm tra mạng và thử lại.',
+      };
+    }
     return {
-      'status': 'SUCCESS',
-      'idNhanVien': int.tryParse(maNhanVien) ?? 1,
-      'hoTen': 'Nhân viên #$maNhanVien',
-      'thoiGian': DateTime.now().toIso8601String(),
-      'loai': 'IN',
-      'trangThai': 'ON_TIME',
-      'thongBao': 'Chấm công thành công! (Mô phỏng IoT)'
+      'success': false,
+      'message': 'Máy chấm công trả về phản hồi không hợp lệ.',
     };
   }
 
-  /// IoT: Lấy nhật ký lịch sử chấm công thời gian thực
+  /// IoT: Lấy nhật ký lịch sử chấm công thời gian thực (lọc phạm vi từ Backend)
   Future<List<Map<String, dynamic>>> getIotLogs() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/iot/logs'))
+          .get(Uri.parse('$baseUrl/api/iot/logs'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return data.map((e) => Map<String, dynamic>.from(e as Map)).toList();
@@ -549,8 +892,11 @@ class ApiService {
   Future<Map<String, dynamic>> getIotKpiSync(int idNhanVien) async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/iot/kpi-sync/$idNhanVien'))
+          .get(Uri.parse('$baseUrl/api/iot/kpi-sync/$idNhanVien'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return <String, dynamic>{};
+      }
       if (res.statusCode == 200) {
         return jsonDecode(utf8.decode(res.bodyBytes));
       }
@@ -571,8 +917,11 @@ class ApiService {
   Future<List<TieuChiKpi>> getKpiCriteria() async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/kpi/tieu-chi'))
+          .get(Uri.parse('$baseUrl/api/kpi/tieu-chi'), headers: _authHeaders())
           .timeout(timeoutDuration);
+      if (_isAuthError(res.statusCode)) {
+        return [];
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
         return data.map((item) => TieuChiKpi.fromJson(item)).toList();
@@ -583,350 +932,214 @@ class ApiService {
     }
   }
 
-  /// Gửi phiếu tự đánh giá
+  /// Gửi phiếu tự đánh giá thật lên Backend (không báo thành công ảo khi lỗi/mất mạng)
   Future<bool> submitSelfEvaluation({
     required int idNhanVien,
     required Map<String, double> scores,
     required String feedback,
     NhanVien? user,
   }) async {
-    // 1. Thử gửi lên Spring Boot backend nếu server đang chạy
+    final trimmedFeedback = feedback.trim();
     try {
       final phieuRes = await http
-          .get(Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/nhan-vien/$idNhanVien'))
+          .get(
+            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/nhan-vien/$idNhanVien'),
+            headers: _authHeaders(),
+          )
           .timeout(timeoutDuration);
-      if (phieuRes.statusCode == 200) {
-        final List<dynamic> phieus = jsonDecode(utf8.decode(phieuRes.bodyBytes));
-        if (phieus.isNotEmpty) {
-          final int idPhieu = phieus.first['idPhieuDanhGia'] ?? 1;
-          await http.post(
-            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu/nhan-vien-nop'),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'danhSachDiem': [
-                {'idChiTiet': 1, 'diemTuCham': scores['kpiProgress'] ?? 4.0},
-                {'idChiTiet': 2, 'diemTuCham': scores['kpiQuality'] ?? 4.0},
-                {'idChiTiet': 3, 'diemTuCham': scores['kpiInitiative'] ?? 4.0},
-                {'idChiTiet': 4, 'diemTuCham': scores['askKnowledge'] ?? 4.0},
-                {'idChiTiet': 5, 'diemTuCham': scores['askSkill'] ?? 4.0},
-                {'idChiTiet': 6, 'diemTuCham': scores['askAttitude'] ?? 4.0},
-              ],
-              'nhanXetChung': feedback,
-            }),
-          ).timeout(timeoutDuration);
+      if (phieuRes.statusCode != 200) {
+        final err = _tryDecodeMap(phieuRes.bodyBytes);
+        throw Exception(
+          err['message']?.toString() ??
+              'Không thể tải phiếu đánh giá (HTTP ${phieuRes.statusCode}).',
+        );
+      }
+
+      final List<dynamic> phieus = jsonDecode(utf8.decode(phieuRes.bodyBytes));
+      if (phieus.isEmpty) {
+        throw Exception('Bạn chưa có phiếu đánh giá nào được phát hành trong kỳ.');
+      }
+
+      final Map<String, dynamic> targetPhieu = phieus
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .lastWhere(
+            (p) {
+              final st = (p['trangThai'] ?? '').toString().toUpperCase();
+              return st == 'DRAFT' || st == 'SELF_SUBMITTED';
+            },
+            orElse: () => Map<String, dynamic>.from(phieus.last as Map),
+          );
+      final int? idPhieu = (targetPhieu['idPhieuDanhGia'] as num?)?.toInt();
+      if (idPhieu == null) {
+        throw Exception('Dữ liệu mã phiếu đánh giá không hợp lệ.');
+      }
+
+      final orderedValues = <double>[
+        scores['kpiProgress'] ?? 4.0,
+        scores['kpiQuality'] ?? 4.0,
+        scores['kpiInitiative'] ?? 4.0,
+        scores['askKnowledge'] ?? 4.0,
+        scores['askSkill'] ?? 4.0,
+        scores['askAttitude'] ?? 4.0,
+      ];
+      List<Map<String, dynamic>> payloadScores = [
+        for (var i = 0; i < orderedValues.length; i++)
+          {
+            'idChiTiet': i + 1,
+            'diemTuCham': orderedValues[i],
+            if (i == 0 && trimmedFeedback.isNotEmpty)
+              'nhanXetTuCham': trimmedFeedback,
+          },
+      ];
+      final ctRes = await http
+          .get(
+            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu'),
+            headers: _authHeaders(),
+          )
+          .timeout(timeoutDuration);
+      if (ctRes.statusCode == 200) {
+        final ctBody = _tryDecodeMap(ctRes.bodyBytes);
+        final List<dynamic> cts =
+            (ctBody['danhSachTieuChi'] as List?) ?? const [];
+        if (cts.isNotEmpty) {
+          payloadScores = [
+            for (var i = 0; i < cts.length && i < orderedValues.length; i++)
+              {
+                'idChiTiet': cts[i]['idChiTiet'],
+                'diemTuCham': orderedValues[i],
+                if (i == 0 && trimmedFeedback.isNotEmpty)
+                  'nhanXetTuCham': trimmedFeedback,
+              },
+          ];
         }
       }
-    } catch (_) {}
-
-    // 2. Luôn cập nhật vào bộ nhớ dùng chung để Trưởng phòng thấy ngay lập tức
-    _initSubordinateEvaluationsIfEmpty();
-
-    final kp = scores['kpiProgress'] ?? 4.0;
-    final kq = scores['kpiQuality'] ?? 4.0;
-    final ki = scores['kpiInitiative'] ?? 4.0;
-    final ak = scores['askKnowledge'] ?? 4.0;
-    final as = scores['askSkill'] ?? 4.0;
-    final aa = scores['askAttitude'] ?? 4.0;
-    const iotScore = 4.8;
-
-    final kpiScore = double.parse(((kp + kq + ki + iotScore) / 4.0).toStringAsFixed(2));
-    final askScore = double.parse(((ak + as + aa) / 3.0).toStringAsFixed(2));
-    final combined = double.parse((0.6 * kpiScore + 0.4 * askScore).toStringAsFixed(2));
-
-    final String empName = user?.hoTen ?? (idNhanVien == 1 ? 'Hoàng Văn Thắng' : 'Nhân viên #$idNhanVien');
-    final String username = user?.tenDangNhap ?? 'nv$idNhanVien';
-    final String tenure = (user?.thamNienHienThi != null && user!.thamNienHienThi.isNotEmpty)
-        ? user.thamNienHienThi
-        : '6 năm 7 tháng';
-
-    // Tìm xem nhân viên này đã có trong danh sách cấp dưới chưa
-    final existingIndex = _cachedSubordinateEvaluations!.indexWhere((e) => e['idNhanVien'] == idNhanVien);
-
-    final evaluationRecord = {
-      'idPhieuDanhGia': existingIndex >= 0 ? _cachedSubordinateEvaluations![existingIndex]['idPhieuDanhGia'] : 100 + idNhanVien,
-      'idNhanVien': idNhanVien,
-      'hoTen': empName,
-      'tenDangNhap': username,
-      'chucVu': user?.idChucVu == 1 ? 'Lập trình viên Senior' : 'Chuyên viên kỹ thuật',
-      'phongBan': 'Khối CNTT',
-      'thamNienChiTiet': tenure,
-      'trangThai': 'SELF_SUBMITTED', // Trạng thái: Chờ Trưởng phòng duyệt!
-      'ngayNop': 'Vừa xong',
-      'iotDisciplineScore': iotScore,
-      'iotDays': 22,
-      'iotRate': 95.5,
-      'diemTuChamKpi': kpiScore,
-      'diemTuChamAsk': askScore,
-      'diemTuChamChung': combined,
-      'scores': {
-        'kpiProgress': kp,
-        'kpiQuality': kq,
-        'kpiInitiative': ki,
-        'askKnowledge': ak,
-        'askSkill': as,
-        'askAttitude': aa,
-      },
-      'nhanXetTuCham': feedback.trim().isNotEmpty
-          ? feedback.trim()
-          : 'Đã hoàn thành tốt các chỉ tiêu KPI và nhiệm vụ Sprint trong kỳ.',
-      'nhanXetQuanLy': '',
-    };
-
-    if (existingIndex >= 0) {
-      _cachedSubordinateEvaluations!.removeAt(existingIndex);
+      final nopRes = await http.post(
+        Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu/nhan-vien-nop'),
+        headers: _authHeaders(json: true),
+        body: jsonEncode({
+          'danhSachDiem': payloadScores,
+          'nhanXetChung': trimmedFeedback,
+        }),
+      ).timeout(timeoutDuration);
+      if (nopRes.statusCode == 200) {
+        _cachedDssResults.remove(idNhanVien);
+        return true;
+      }
+      final err = _tryDecodeMap(nopRes.bodyBytes);
+      throw Exception(
+        err['message']?.toString() ??
+            'Không thể nộp phiếu (HTTP ${nopRes.statusCode}).',
+      );
+    } on Exception {
+      rethrow;
+    } catch (e) {
+      throw Exception('Không thể kết nối Backend ($baseUrl): $e');
     }
-    // Đưa phiếu này lên ĐẦU DANH SÁCH để Trưởng phòng thấy đầu tiên!
-    _cachedSubordinateEvaluations!.insert(0, evaluationRecord);
-
-    await Future.delayed(const Duration(milliseconds: 300));
-    return true;
   }
 
-  void _initSubordinateEvaluationsIfEmpty() {
-    _cachedSubordinateEvaluations ??= _getInitialMockSubordinateEvaluations();
-  }
-
-  /// Lấy danh sách phiếu đánh giá của cấp dưới mà Trưởng phòng/Quản lý cần chấm
-  Future<List<Map<String, dynamic>>> getManagerEvaluations(int idNguoiDanhGia) async {
-    _initSubordinateEvaluationsIfEmpty();
-
+  /// Lấy chi tiết 1 phiếu đánh giá kèm điểm tự chấm/quản lý chấm từng tiêu chí
+  Future<Map<String, dynamic>?> getEvaluationDetail(int idPhieu) async {
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/quan-ly/$idNguoiDanhGia'))
+          .get(
+            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu'),
+            headers: _authHeaders(),
+          )
+          .timeout(timeoutDuration);
+      if (res.statusCode == 200) {
+        return _tryDecodeMap(res.bodyBytes);
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Lấy danh sách phiếu đánh giá thật của cấp dưới từ Backend (không trộn dữ liệu mock)
+  Future<List<Map<String, dynamic>>> getManagerEvaluations(int idNguoiDanhGia) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/quan-ly/$idNguoiDanhGia'),
+            headers: _authHeaders(),
+          )
           .timeout(timeoutDuration);
       if (res.statusCode == 200) {
         final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
-        if (data.isNotEmpty) {
-          for (final item in data) {
-            final idNv = item['idNhanVien'] as int?;
-            if (idNv != null) {
-              final idx = _cachedSubordinateEvaluations!.indexWhere((e) => e['idNhanVien'] == idNv);
-              if (idx < 0) {
-                _cachedSubordinateEvaluations!.add(Map<String, dynamic>.from(item as Map));
-              }
-            }
-          }
-        }
+        return data
+            .map((item) => Map<String, dynamic>.from(item as Map))
+            .where((map) {
+              final idNv = (map['idNhanVien'] as num?)?.toInt();
+              return idNv == null || idNv != idNguoiDanhGia;
+            })
+            .toList();
       }
-    } catch (_) {}
-
-    return List<Map<String, dynamic>>.from(_cachedSubordinateEvaluations!);
+      return [];
+    } catch (_) {
+      return [];
+    }
   }
 
-  /// Quản lý duyệt và chấm lại điểm đánh giá cho nhân viên, kích hoạt DSS
+  /// Quản lý duyệt và chấm lại điểm đánh giá thật lên Backend, kích hoạt DSS
   Future<Map<String, dynamic>> submitManagerReview({
     required int idPhieu,
     required List<Map<String, dynamic>> scores,
     required String feedback,
   }) async {
+    final trimmedFeedback = feedback.trim();
     try {
+      List<Map<String, dynamic>> payloadScores = [
+        for (var i = 0; i < scores.length; i++)
+          {
+            ...scores[i],
+            if (i == 0 && trimmedFeedback.isNotEmpty)
+              'nhanXetQuanLy': trimmedFeedback,
+          },
+      ];
+      final ctRes = await http
+          .get(
+            Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu'),
+            headers: _authHeaders(),
+          )
+          .timeout(timeoutDuration);
+      if (ctRes.statusCode == 200) {
+        final ctBody = _tryDecodeMap(ctRes.bodyBytes);
+        final List<dynamic> cts =
+            (ctBody['danhSachTieuChi'] as List?) ?? const [];
+        if (cts.isNotEmpty) {
+          payloadScores = [
+            for (var i = 0; i < cts.length && i < scores.length; i++)
+              {
+                ...scores[i],
+                'idChiTiet': cts[i]['idChiTiet'],
+                if (i == 0 && trimmedFeedback.isNotEmpty)
+                  'nhanXetQuanLy': trimmedFeedback,
+              },
+          ];
+        }
+      }
       final res = await http.post(
         Uri.parse('$baseUrl/api/kpi/phieu-danh-gia/$idPhieu/quan-ly-duyet'),
-        headers: {'Content-Type': 'application/json'},
+        headers: _authHeaders(json: true),
         body: jsonEncode({
-          'danhSachDiem': scores,
-          'nhanXetQuanLy': feedback,
+          'danhSachDiem': payloadScores,
+          'nhanXetQuanLy': trimmedFeedback,
         }),
       ).timeout(timeoutDuration);
       if (res.statusCode == 200) {
-        _updateLocalCacheAfterManagerReview(idPhieu, scores, feedback);
-        return jsonDecode(utf8.decode(res.bodyBytes));
+        _cachedDssResults.clear();
+        return Map<String, dynamic>.from(
+          jsonDecode(utf8.decode(res.bodyBytes)) as Map,
+        );
       }
-    } catch (_) {}
-
-    return _updateLocalCacheAfterManagerReview(idPhieu, scores, feedback);
-  }
-
-  Map<String, dynamic> _updateLocalCacheAfterManagerReview(
-    int idPhieu,
-    List<Map<String, dynamic>> scores,
-    String feedback,
-  ) {
-    _initSubordinateEvaluationsIfEmpty();
-
-    final idx = _cachedSubordinateEvaluations!.indexWhere((e) => e['idPhieuDanhGia'] == idPhieu);
-    double kpiAvg = 4.3;
-    double askAvg = 4.3;
-    if (scores.length >= 6) {
-      kpiAvg = ((scores[0]['diemQuanLyCham'] as num).toDouble() +
-              (scores[1]['diemQuanLyCham'] as num).toDouble() +
-              (scores[2]['diemQuanLyCham'] as num).toDouble() +
-              4.8) /
-          4.0;
-      askAvg = ((scores[3]['diemQuanLyCham'] as num).toDouble() +
-              (scores[4]['diemQuanLyCham'] as num).toDouble() +
-              (scores[5]['diemQuanLyCham'] as num).toDouble()) /
-          3.0;
+      final err = _tryDecodeMap(res.bodyBytes);
+      throw Exception(
+        err['message']?.toString() ??
+            'Không thể duyệt phiếu này (HTTP ${res.statusCode}).',
+      );
+    } on Exception {
+      rethrow;
+    } catch (e) {
+      throw Exception('Không thể kết nối Backend ($baseUrl): $e');
     }
-    final combined = double.parse((0.6 * kpiAvg + 0.4 * askAvg).toStringAsFixed(2));
-    final viTri9Box = combined >= 4.3
-        ? 'Star (Ngôi sao)'
-        : (combined >= 3.8 ? 'High Potential (Tiềm năng cao)' : 'Core Player (Trụ cột công ty)');
-
-    int targetEmpId = 1;
-    String targetEmpName = 'Hoàng Văn Thắng';
-
-    if (idx >= 0) {
-      _cachedSubordinateEvaluations![idx]['trangThai'] = 'COMPLETED';
-      _cachedSubordinateEvaluations![idx]['diemQuanLyChot'] = combined;
-      _cachedSubordinateEvaluations![idx]['viTri9Box'] = viTri9Box;
-      _cachedSubordinateEvaluations![idx]['nhanXetQuanLy'] = feedback;
-      targetEmpId = _cachedSubordinateEvaluations![idx]['idNhanVien'] as int? ?? 1;
-      targetEmpName = _cachedSubordinateEvaluations![idx]['hoTen'] as String? ?? 'Hoàng Văn Thắng';
-    }
-
-    _cachedDssResults[targetEmpId] = DssResult(
-      idNhanVien: targetEmpId,
-      hoTen: targetEmpName,
-      idPhieuDanhGia: idPhieu,
-      tongDiemKpi: double.parse(kpiAvg.toStringAsFixed(2)),
-      tongDiemNangLuc: double.parse(askAvg.toStringAsFixed(2)),
-      diemDanhGiaChung: combined,
-      viTri9Box: viTri9Box,
-      deXuat: feedback.isNotEmpty ? feedback : 'Quản lý trực tiếp đã thẩm định: Đạt chuẩn xuất sắc kỳ đánh giá.',
-      ngayTinhToan: DateTime.now().toIso8601String(),
-    );
-
-    return {
-      'success': true,
-      'message': 'Quản lý đã thẩm định & chấm điểm thành công!',
-      'ketQuaDss': {
-        'idPhieuDanhGia': idPhieu,
-        'tongDiemKpi': double.parse(kpiAvg.toStringAsFixed(2)),
-        'tongDiemNangLuc': double.parse(askAvg.toStringAsFixed(2)),
-        'diemDanhGiaChung': combined,
-        'viTri9Box': viTri9Box,
-        'deXuat': feedback.isNotEmpty ? feedback : 'Quy hoạch cán bộ nguồn, đề xuất tăng 15% lương.',
-      }
-    };
-  }
-
-  List<Map<String, dynamic>> _getInitialMockSubordinateEvaluations() {
-    return [
-      {
-        'idPhieuDanhGia': 100,
-        'idNhanVien': 1,
-        'hoTen': 'Hoàng Văn Thắng',
-        'tenDangNhap': 'nv01',
-        'chucVu': 'Lập trình viên Senior',
-        'phongBan': 'Khối CNTT',
-        'thamNienChiTiet': '6 năm 7 tháng',
-        'trangThai': 'DRAFT', // Mặc định chưa nộp
-        'ngayNop': '-',
-        'iotDisciplineScore': 4.8,
-        'iotDays': 22,
-        'iotRate': 95.5,
-        'diemTuChamKpi': 0.0,
-        'diemTuChamAsk': 0.0,
-        'diemTuChamChung': 0.0,
-        'scores': {},
-        'nhanXetTuCham': '',
-        'nhanXetQuanLy': '',
-      },
-      {
-        'idPhieuDanhGia': 101,
-        'idNhanVien': 2,
-        'hoTen': 'Phạm Minh Tuấn',
-        'tenDangNhap': 'nv02',
-        'chucVu': 'Lập trình viên Flutter & Mobile',
-        'phongBan': 'Khối CNTT',
-        'thamNienChiTiet': '2 năm 4 tháng',
-        'trangThai': 'SELF_SUBMITTED', // Chờ Trưởng phòng duyệt
-        'ngayNop': '24/11/2026',
-        'iotDisciplineScore': 4.8,
-        'iotDays': 22,
-        'iotRate': 95.5,
-        'diemTuChamKpi': 4.33,
-        'diemTuChamAsk': 4.33,
-        'diemTuChamChung': 4.33,
-        'scores': {
-          'kpiProgress': 4.0,
-          'kpiQuality': 4.0,
-          'kpiInitiative': 5.0,
-          'askKnowledge': 4.0,
-          'askSkill': 4.0,
-          'askAttitude': 5.0,
-        },
-        'nhanXetTuCham': 'Em đã hoàn thành đúng hạn 100% các task Sprint trong quý 4, chủ động xây dựng module Mobile Flutter và hỗ trợ team kiểm thử API. Em tự đánh giá hoàn thành tốt mục tiêu.',
-        'nhanXetQuanLy': '',
-      },
-      {
-        'idPhieuDanhGia': 102,
-        'idNhanVien': 3,
-        'hoTen': 'Đỗ Thu Hà',
-        'tenDangNhap': 'nv03',
-        'chucVu': 'Kỹ sư Đảm bảo Chất lượng (QA/QC)',
-        'phongBan': 'Khối CNTT',
-        'thamNienChiTiet': '4 năm 1 tháng',
-        'trangThai': 'SELF_SUBMITTED', // Chờ Trưởng phòng duyệt
-        'ngayNop': '23/11/2026',
-        'iotDisciplineScore': 5.0,
-        'iotDays': 22,
-        'iotRate': 100.0,
-        'diemTuChamKpi': 4.67,
-        'diemTuChamAsk': 4.33,
-        'diemTuChamChung': 4.53,
-        'scores': {
-          'kpiProgress': 5.0,
-          'kpiQuality': 5.0,
-          'kpiInitiative': 4.0,
-          'askKnowledge': 4.0,
-          'askSkill': 4.0,
-          'askAttitude': 5.0,
-        },
-        'nhanXetTuCham': 'Đã kiểm thử toàn bộ các kịch bản tính toán DSS và phát hiện sớm 12 bug trước khi release. Duy trì kỷ luật 100% đúng giờ.',
-        'nhanXetQuanLy': '',
-      },
-      {
-        'idPhieuDanhGia': 103,
-        'idNhanVien': 4,
-        'hoTen': 'Vũ Đức Nam',
-        'tenDangNhap': 'nv04',
-        'chucVu': 'Kiến trúc sư Phần mềm (Solution Architect)',
-        'phongBan': 'Khối CNTT',
-        'thamNienChiTiet': '7 năm 2 tháng',
-        'trangThai': 'COMPLETED', // Đã duyệt
-        'ngayNop': '20/11/2026',
-        'iotDisciplineScore': 4.9,
-        'iotDays': 22,
-        'iotRate': 98.0,
-        'diemTuChamKpi': 4.67,
-        'diemTuChamAsk': 4.67,
-        'diemTuChamChung': 4.67,
-        'scores': {
-          'kpiProgress': 5.0,
-          'kpiQuality': 5.0,
-          'kpiInitiative': 5.0,
-          'askKnowledge': 5.0,
-          'askSkill': 5.0,
-          'askAttitude': 4.0,
-        },
-        'nhanXetTuCham': 'Đã thiết kế chuẩn kiến trúc 4 tầng cho toàn bộ hệ thống HRM KPI DSS, hỗ trợ microservice AI FastAPI tích hợp thông suốt.',
-        'nhanXetQuanLy': 'Xuất sắc! Nam là trụ cột kỹ thuật của cả phòng, giải quyết xuất sắc các bài toán hóc búa về kiến trúc.',
-        'diemQuanLyChot': 4.72,
-        'viTri9Box': 'Star (Ngôi sao)',
-      },
-      {
-        'idPhieuDanhGia': 104,
-        'idNhanVien': 5,
-        'hoTen': 'Nguyễn Quang Dũng',
-        'tenDangNhap': 'nv05',
-        'chucVu': 'Lập trình viên Backend Junior',
-        'phongBan': 'Khối CNTT',
-        'thamNienChiTiet': '1 năm 3 tháng',
-        'trangThai': 'DRAFT', // Chưa nộp
-        'ngayNop': '-',
-        'iotDisciplineScore': 4.2,
-        'iotDays': 20,
-        'iotRate': 85.0,
-        'diemTuChamKpi': 0.0,
-        'diemTuChamAsk': 0.0,
-        'diemTuChamChung': 0.0,
-        'scores': {},
-        'nhanXetTuCham': '',
-        'nhanXetQuanLy': '',
-      },
-    ];
   }
 
   // ================= DỮ LIỆU DỰ PHÒNG OFFLINE ĐỒNG BỘ 50 NHÂN SỰ =================
@@ -1091,14 +1304,14 @@ class ApiService {
   }
 
   // =========================================================================
-  // CHỨC NĂNG NHẬP HỒ SƠ NHÂN VIÊN TỪ PDF (CHỈ DÀNH CHO ADMIN)
+  // CHỨC NĂNG NHẬP HỒ SƠ NHÂN VIÊN TỪ PDF (CHỈ DÀNH CHO ADMIN — XÁC THỰC BEARER TOKEN)
   // =========================================================================
   Future<Uint8List?> downloadSampleEmployeePdf() async {
     try {
       final res = await http
           .get(
             Uri.parse('$baseUrl/api/nhan-vien/import-pdf/sample'),
-            headers: {'ngrok-skip-browser-warning': 'true'},
+            headers: _authHeaders(),
           )
           .timeout(const Duration(seconds: 10));
       if (res.statusCode == 200) {
@@ -1111,26 +1324,25 @@ class ApiService {
   Future<Map<String, dynamic>> previewImportEmployeePdf({
     required Uint8List bytes,
     required String fileName,
-    required String role,
+    String role = '',
   }) async {
     try {
       final request = http.MultipartRequest(
         'POST',
         Uri.parse('$baseUrl/api/nhan-vien/import-pdf/preview'),
       );
-      request.headers['X-User-Role'] = role;
-      request.headers['ngrok-skip-browser-warning'] = 'true';
+      request.headers.addAll(_authHeaders());
       request.files.add(
         http.MultipartFile.fromBytes('file', bytes, filename: fileName),
       );
       final streamed = await request.send().timeout(const Duration(seconds: 15));
-      final body = await streamed.stream.bytesToString();
-      final decoded = jsonDecode(body);
-      if (decoded is Map<String, dynamic>) {
+      final bodyBytes = await streamed.stream.toBytes();
+      final decoded = _tryDecodeMap(bodyBytes);
+      if (decoded.isNotEmpty) {
+        if (streamed.statusCode != 200) {
+          decoded['success'] = false;
+        }
         return decoded;
-      }
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
       }
       return {'success': false, 'message': 'Phản hồi không hợp lệ từ server'};
     } catch (e) {
@@ -1143,27 +1355,337 @@ class ApiService {
 
   Future<Map<String, dynamic>> confirmImportEmployeePdf({
     required List<Map<String, dynamic>> employees,
-    required String role,
+    String role = '',
   }) async {
     try {
       final res = await http
           .post(
             Uri.parse('$baseUrl/api/nhan-vien/import-pdf/confirm'),
-            headers: {
-              'Content-Type': 'application/json',
-              'X-User-Role': role,
-              'ngrok-skip-browser-warning': 'true',
-            },
+            headers: _authHeaders(json: true),
             body: jsonEncode(employees),
           )
           .timeout(const Duration(seconds: 15));
-      final decoded = jsonDecode(res.body);
-      if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
+      final decoded = _tryDecodeMap(res.bodyBytes);
+      if (decoded.isNotEmpty) {
+        if (res.statusCode != 200) {
+          decoded['success'] = false;
+        }
+        return decoded;
       }
       return {'success': false, 'message': 'Phản hồi không hợp lệ'};
     } catch (e) {
       return {'success': false, 'message': 'Lỗi lưu dữ liệu: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> getLocalImportPdfFiles({
+    String role = '',
+  }) async {
+    try {
+      final res = await http
+          .get(
+            Uri.parse('$baseUrl/api/nhan-vien/import-pdf/local-files'),
+            headers: _authHeaders(),
+          )
+          .timeout(const Duration(seconds: 8));
+      final map = _tryDecodeMap(res.bodyBytes);
+      if (map.isNotEmpty) {
+        if (res.statusCode != 200) {
+          map['success'] = false;
+          map['message'] ??= 'Server trả về HTTP ${res.statusCode}';
+        }
+        return map;
+      }
+      return {
+        'success': false,
+        'files': [],
+        'message': 'Phản hồi không hợp lệ (HTTP ${res.statusCode})',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'files': [],
+        'message': 'Không kết nối được backend ($baseUrl): $e',
+      };
+    }
+  }
+
+  Future<Map<String, dynamic>> previewLocalImportEmployeePdf({
+    required String fileName,
+    String role = '',
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/nhan-vien/import-pdf/preview-local'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({'fileName': fileName}),
+          )
+          .timeout(const Duration(seconds: 12));
+      final decoded = _tryDecodeMap(res.bodyBytes);
+      if (decoded.isNotEmpty) {
+        if (res.statusCode != 200) {
+          decoded['success'] = false;
+        }
+        return decoded;
+      }
+      return {'success': false, 'message': 'Phản hồi không hợp lệ từ server'};
+    } catch (e) {
+      return {
+        'success': false,
+        'message': 'Không đọc được file từ E:\\file_nhap: $e',
+      };
+    }
+  }
+
+  Future<Map<String, dynamic>> createSampleInLocalImportFolder({
+    String role = '',
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse(
+                '$baseUrl/api/nhan-vien/import-pdf/create-sample-in-folder'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({}),
+          )
+          .timeout(const Duration(seconds: 10));
+      final decoded = _tryDecodeMap(res.bodyBytes);
+      if (decoded.isNotEmpty) {
+        if (res.statusCode != 200) {
+          decoded['success'] = false;
+        }
+        return decoded;
+      }
+      return {'success': false, 'message': 'Không tạo được file mẫu'};
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  Future<Map<String, dynamic>> saveExportedPdfToDisk({
+    required Uint8List bytes,
+    required String fileName,
+  }) async {
+    try {
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$baseUrl/api/pdf/export-raw'),
+      );
+      request.headers.addAll(_authHeaders());
+      request.fields['fileName'] = fileName;
+      request.files.add(
+        http.MultipartFile.fromBytes('file', bytes, filename: fileName),
+      );
+      final streamed =
+          await request.send().timeout(const Duration(seconds: 12));
+      final bodyBytes = await streamed.stream.toBytes();
+      final decoded = _tryDecodeMap(bodyBytes);
+      if (decoded.isNotEmpty) {
+        return decoded;
+      }
+      return {'success': false};
+    } catch (e) {
+      return {'success': false, 'message': e.toString()};
+    }
+  }
+
+  // =========================================================================
+  // QUẢN LÝ HỒ SƠ NHÂN SỰ, TỰ SỬA LIÊN HỆ & ĐỔI MẬT KHẨU
+  // =========================================================================
+  Future<Map<String, dynamic>> getOrgCatalog() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/nhan-vien/danh-muc'), headers: _authHeaders())
+          .timeout(timeoutDuration);
+      if (res.statusCode == 200) {
+        return _tryDecodeMap(res.bodyBytes);
+      }
+    } catch (_) {}
+    return {'phongBans': <dynamic>[], 'chucVus': <dynamic>[], 'vaiTros': <dynamic>[], 'quanLys': <dynamic>[]};
+  }
+
+  Future<Map<String, dynamic>> createEmployeeHr(Map<String, dynamic> payload) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/nhan-vien'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = (res.statusCode == 200 || res.statusCode == 201) && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã thêm hồ sơ nhân sự.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateEmployeeHr(int id, Map<String, dynamic> payload) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/nhan-vien/$id'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã cập nhật hồ sơ.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateEmployeeStatus(int id, bool active) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/nhan-vien/$id/trang-thai'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({'trangThaiHoatDong': active}),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã cập nhật trạng thái.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateMyContact(Map<String, dynamic> payload) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/nhan-vien/me'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã cập nhật thông tin liên hệ.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> changePassword({
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/auth/change-password'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({
+              'currentPassword': currentPassword,
+              'newPassword': newPassword,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đổi mật khẩu thành công!' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  // =========================================================================
+  // QUẢN LÝ TÀI KHOẢN ĐĂNG NHẬP (CHỈ ADMIN)
+  // =========================================================================
+  Future<List<Map<String, dynamic>>> getAccounts() async {
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/api/tai-khoan'), headers: _authHeaders())
+          .timeout(timeoutDuration);
+      if (res.statusCode == 200) {
+        final List<dynamic> data = jsonDecode(utf8.decode(res.bodyBytes));
+        return data.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+      }
+    } catch (_) {}
+    return [];
+  }
+
+  Future<Map<String, dynamic>> assignAccount(Map<String, dynamic> payload) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/tai-khoan'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode(payload),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = (res.statusCode == 200 || res.statusCode == 201) && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã cấp tài khoản.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateAccountRole(int idNhanVien, String role) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/tai-khoan/$idNhanVien/vai-tro'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({'role': role}),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã đổi vai trò.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> updateAccountStatus(int idNhanVien, bool active) async {
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$baseUrl/api/tai-khoan/$idNhanVien/trang-thai'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({'trangThaiHoatDong': active}),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã cập nhật trạng thái.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> resetAccountPassword(int idNhanVien, {String? newPassword}) async {
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/api/tai-khoan/$idNhanVien/reset-mat-khau'),
+            headers: _authHeaders(json: true),
+            body: jsonEncode({'newPassword': ?newPassword}),
+          )
+          .timeout(const Duration(seconds: 10));
+      final data = _tryDecodeMap(res.bodyBytes);
+      data['success'] = res.statusCode == 200 && data['success'] != false;
+      data['message'] ??= data['success'] == true ? 'Đã đặt lại mật khẩu.' : 'Lỗi HTTP ${res.statusCode}';
+      return data;
+    } catch (e) {
+      return {'success': false, 'message': 'Không kết nối được Backend: $e'};
     }
   }
 }

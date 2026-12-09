@@ -8,6 +8,7 @@ import 'employee_directory_screen.dart';
 import 'iot_attendance_screen.dart';
 import 'ai_hub_screen.dart';
 import 'ai_chat_screen.dart';
+import 'account_management_screen.dart';
 
 class ExecutiveScreen extends StatefulWidget {
   final NhanVien? currentUser;
@@ -20,7 +21,13 @@ class ExecutiveScreen extends StatefulWidget {
 class _ExecutiveScreenState extends State<ExecutiveScreen> {
   final ApiService _api = ApiService();
   bool _isLoading = true;
+  bool _isApprovingAll = false;
   Map<String, dynamic>? _matrixData;
+  List<Map<String, dynamic>> _aiRisks = [];
+  List<NhanVien> _adminEmployees = [];
+  List<Map<String, dynamic>> _iotDevices = [];
+  double _weightKpi = 0.60;
+  double _weightAsk = 0.40;
 
   NhanVien get _effectiveUser =>
       widget.currentUser ??
@@ -30,7 +37,10 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
         hoTen: 'Quản Trị Viên Hệ Thống',
         email: 'admin@company.com',
       );
-  List<Map<String, dynamic>> _aiRisks = [];
+
+  bool get _isAdmin =>
+      _effectiveUser.idVaiTro == 1 ||
+      _effectiveUser.tenDangNhap.toLowerCase() == 'admin';
 
   @override
   void initState() {
@@ -41,20 +51,46 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
   Future<void> _loadExecutiveData() async {
     setState(() => _isLoading = true);
     try {
+      if (_isAdmin) {
+        final results = await Future.wait([
+          _api.getAllEmployees(),
+          _api.getIotDevices(),
+        ]);
+        if (mounted) {
+          setState(() {
+            _adminEmployees = results[0] as List<NhanVien>;
+            _iotDevices = results[1] as List<Map<String, dynamic>>;
+            _isLoading = false;
+          });
+        }
+        return;
+      }
+
       final results = await Future.wait([
         _api.getCompany9BoxMatrix(),
         _api.getAllAiRisks(),
+        _api.getDssConfig(),
       ]);
       if (mounted) {
+        final matrixMap = results[0] is Map
+            ? Map<String, dynamic>.from(results[0] as Map)
+            : null;
+        final cfgMap = results[2] is Map
+            ? Map<String, dynamic>.from(results[2] as Map)
+            : <String, dynamic>{};
         setState(() {
-          _matrixData = results[0] is Map
-              ? Map<String, dynamic>.from(results[0] as Map)
-              : null;
+          _matrixData = matrixMap;
           _aiRisks =
               (results[1] as List?)
                   ?.map((e) => Map<String, dynamic>.from(e as Map))
                   .toList() ??
               [];
+          _weightKpi = (cfgMap['trongSoKpi'] as num?)?.toDouble() ??
+              (matrixMap?['trongSoKpi'] as num?)?.toDouble() ??
+              0.60;
+          _weightAsk = (cfgMap['trongSoAsk'] as num?)?.toDouble() ??
+              (matrixMap?['trongSoAsk'] as num?)?.toDouble() ??
+              0.40;
           _isLoading = false;
         });
       }
@@ -65,15 +101,84 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
     }
   }
 
+  Future<void> _confirmAndApproveAllDss() async {
+    if (_isAdmin || _isApprovingAll) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.verified_rounded, color: AppTheme.primary),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Phê duyệt toàn bộ quyết sách',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          'Xác nhận chốt cuối toàn bộ phiếu đánh giá đã nộp/đã duyệt sang trạng thái BOD_APPROVED trong SQL Server với tỷ trọng '
+          '${(_weightKpi * 100).round()}% KPI + ${(_weightAsk * 100).round()}% ASK? (Bỏ qua phiếu nháp DRAFT và phiếu cá nhân.)',
+          style: const TextStyle(fontSize: 13, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Hủy'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.success),
+            child: const Text('Xác nhận duyệt'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isApprovingAll = true);
+    final res = await _api.approveAllDss();
+    if (!mounted) return;
+    setState(() => _isApprovingAll = false);
+
+    final ok = res['success'] == true;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res['message']?.toString() ??
+              (ok ? 'Đã phê duyệt quyết sách DSS xuống SQL Server.' : 'Phê duyệt thất bại.'),
+        ),
+        backgroundColor: ok ? AppTheme.success : AppTheme.danger,
+        duration: const Duration(seconds: 4),
+      ),
+    );
+    if (ok) {
+      await _loadExecutiveData();
+    }
+  }
+
   Color _getBoxColor(String boxName) {
-    if (boxName.contains('Star')) return AppTheme.success;
-    if (boxName.contains('High Potential')) return AppTheme.primaryLight;
-    if (boxName.contains('Core') || boxName.contains('High Performer')) {
+    final b = boxName.toLowerCase();
+    if (b.contains('star') || b.contains('ngôi sao')) return AppTheme.success;
+    if (b.contains('high potential') || b.contains('tiềm năng')) {
+      return AppTheme.primaryLight;
+    }
+    if (b.contains('core') || b.contains('high performer') || b.contains('trụ cột')) {
       return AppTheme.secondary;
     }
-    if (boxName.contains('cải thiện') ||
-        boxName.contains('Dilemma') ||
-        boxName.contains('Enigma')) {
+    if (b.contains('solid') ||
+        b.contains('chuyên môn vững') ||
+        b.contains('effective') ||
+        b.contains('trung bình')) {
+      return AppTheme.info;
+    }
+    if (b.contains('cải thiện') ||
+        b.contains('dilemma') ||
+        b.contains('enigma') ||
+        b.contains('chưa phát huy')) {
       return AppTheme.warning;
     }
     return AppTheme.danger;
@@ -220,31 +325,31 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
                                         ),
                                       ),
                                       const SizedBox(height: 10),
-                                      SizedBox(
-                                        width: double.infinity,
-                                        child: OutlinedButton.icon(
-                                          onPressed: () {
-                                            Navigator.pop(ctx);
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(
-                                                content: Text(
-                                                  'Đã duyệt quyết sách cho ${emp['hoTen']}.',
-                                                ),
-                                                backgroundColor:
-                                                    AppTheme.success,
-                                              ),
-                                            );
-                                          },
-                                          icon: const Icon(
-                                            Icons.check_circle_outline,
-                                            size: 16,
+                                      Row(
+                                        children: [
+                                          Icon(
+                                            (emp['trangThai'] ?? '').toString().toUpperCase() == 'BOD_APPROVED'
+                                                ? Icons.verified_rounded
+                                                : Icons.schedule_rounded,
+                                            size: 15,
+                                            color: (emp['trangThai'] ?? '').toString().toUpperCase() == 'BOD_APPROVED'
+                                                ? AppTheme.success
+                                                : AppTheme.textSecondary,
                                           ),
-                                          label: const Text(
-                                            'Phê duyệt',
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            (emp['trangThai'] ?? '').toString().toUpperCase() == 'BOD_APPROVED'
+                                                ? 'Đã chốt quyết sách BOD'
+                                                : 'Trạng thái: ${emp['trangThai'] ?? 'COMPLETED'}',
+                                            style: TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: (emp['trangThai'] ?? '').toString().toUpperCase() == 'BOD_APPROVED'
+                                                  ? AppTheme.success
+                                                  : AppTheme.textSecondary,
+                                            ),
                                           ),
-                                        ),
+                                        ],
                                       ),
                                     ],
                                   ),
@@ -268,6 +373,10 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
       return const Center(child: CircularProgressIndicator());
     }
 
+    if (_isAdmin) {
+      return _buildAdminDashboard();
+    }
+
     final rawMatrix = _matrixData?['matrix'];
     final matrix = (rawMatrix is Map)
         ? Map<String, dynamic>.from(rawMatrix)
@@ -277,6 +386,7 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
     return RefreshIndicator(
       onRefresh: _loadExecutiveData,
       child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -286,7 +396,7 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             const SizedBox(height: 16),
 
             // Top KPIs & Analytics Cards (2x2 Grid đồng bộ Web)
-            _buildBODStatsGrid(),
+            _buildBODStatsGrid(matrix),
             const SizedBox(height: 16),
 
             // Quick Navigation Actions (Đồng bộ các phân hệ Web)
@@ -306,19 +416,362 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
     );
   }
 
+  Widget _buildAdminDashboard() {
+    final empCount = _adminEmployees.length;
+    final onlineCount = _iotDevices
+        .where((d) => (d['status'] ?? '').toString().toUpperCase() == 'ONLINE')
+        .length;
+
+    return RefreshIndicator(
+      onRefresh: _loadExecutiveData,
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(18),
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  colors: [Color(0xFF0F172A), Color(0xFF1E3A8A)],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(18),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(11),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(
+                          Icons.shield_rounded,
+                          color: Colors.lightBlueAccent,
+                          size: 28,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'QUẢN TRỊ HỆ THỐNG KIÊM NHÂN SỰ',
+                              style: TextStyle(
+                                color: Colors.white70,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.8,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            const Text(
+                              'Tài khoản, Hồ sơ & IoT',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '$empCount hồ sơ • $onlineCount/${_iotDevices.length} thiết bị online',
+                              style: const TextStyle(color: Colors.white70, fontSize: 11.5),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  SizedBox(
+                    width: double.infinity,
+                    child: ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.primaryLight,
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (ctx) => EmployeeDirectoryScreen(
+                              currentUser: _effectiveUser,
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.folder_open_rounded, size: 18),
+                      label: const Text(
+                        'Mở Nhân sự & Nhập PDF (E:\\file_nhap)',
+                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Expanded(
+                  child: _statCard(
+                    'TỔNG HỒ SƠ NHÂN SỰ',
+                    '$empCount',
+                    'Đồng bộ SQL Server',
+                    Icons.groups_rounded,
+                    AppTheme.primary,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _statCard(
+                    'THIẾT BỊ CHẤM CÔNG',
+                    '$onlineCount / ${_iotDevices.length}',
+                    'Giám sát trực tuyến',
+                    Icons.developer_board_rounded,
+                    AppTheme.success,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: AppTheme.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.grid_view_rounded, color: AppTheme.primary, size: 17),
+                      SizedBox(width: 6),
+                      Text(
+                        'Công cụ quản trị',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13.5,
+                          color: AppTheme.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _quickActionTile(
+                          title: 'Hồ sơ NS',
+                          subtitle: 'Thêm/sửa & PDF',
+                          icon: Icons.groups_rounded,
+                          color: AppTheme.primary,
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (ctx) => EmployeeDirectoryScreen(
+                                  currentUser: _effectiveUser,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _quickActionTile(
+                          title: 'Tài khoản',
+                          subtitle: 'Cấp TK, vai trò, MK',
+                          icon: Icons.manage_accounts_rounded,
+                          color: Colors.indigo,
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (ctx) => AccountManagementScreen(
+                                  currentUser: _effectiveUser,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _quickActionTile(
+                          title: 'Máy chấm công',
+                          subtitle: 'Chấm công cá nhân',
+                          icon: Icons.fingerprint_rounded,
+                          color: AppTheme.secondary,
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (ctx) => IotAttendanceScreen(
+                                  currentUser: _effectiveUser,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _quickActionTile(
+                          title: 'Trợ lý AI',
+                          subtitle: 'Phạm vi cơ bản',
+                          icon: Icons.chat_bubble_rounded,
+                          color: Colors.teal.shade600,
+                          onTap: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (ctx) => AiChatScreen(
+                                  currentUser: _effectiveUser,
+                                  isExecutive: false,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              elevation: 0,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: const BorderSide(color: AppTheme.border),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(Icons.router_rounded, color: AppTheme.secondary, size: 20),
+                        SizedBox(width: 8),
+                        Text(
+                          'Giám sát thiết bị IoT',
+                          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    if (_iotDevices.isEmpty)
+                      const Text(
+                        'Chưa ghi nhận thiết bị chấm công nào đang kết nối.',
+                        style: TextStyle(fontSize: 12.5, color: AppTheme.textSecondary),
+                      )
+                    else
+                      ..._iotDevices.map((dev) {
+                        final online = (dev['status'] ?? '').toString().toUpperCase() == 'ONLINE';
+                        final color = online ? AppTheme.success : AppTheme.danger;
+                        return Container(
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: AppTheme.surfaceVariant,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.developer_board_rounded, color: color, size: 22),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      dev['deviceName']?.toString() ?? dev['deviceId']?.toString() ?? 'Thiết bị IoT',
+                                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${dev['location'] ?? 'Văn phòng'} • Mốc ca sáng: ${dev['workStartTime'] ?? '08:00'}',
+                                      style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                                    ),
+                                    if (dev['lastHeartbeat'] != null)
+                                      Text(
+                                        'Tín hiệu cuối: ${dev['lastHeartbeat']}',
+                                        style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                decoration: BoxDecoration(
+                                  color: color.withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  online ? 'ONLINE' : 'OFFLINE',
+                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: color),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildExecutiveBanner(dynamic total) {
+    final isAdmin =
+        _effectiveUser.idVaiTro == 1 ||
+        _effectiveUser.tenDangNhap.toLowerCase() == 'admin';
+    final totalCount = (total is num && total > 0) ? total.toInt() : 53;
+
     return Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFF0F172A), Color(0xFF1E293B)],
+        gradient: LinearGradient(
+          colors: isAdmin
+              ? const [Color(0xFF0F172A), Color(0xFF1E3A8A)]
+              : const [Color(0xFF0F172A), Color(0xFF1E293B)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(18),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.15),
+            color: Colors.black.withValues(alpha: 0.12),
             blurRadius: 10,
             offset: const Offset(0, 4),
           ),
@@ -329,44 +782,50 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.all(11),
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(14),
+                  color: Colors.white.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(12),
                 ),
-                child: const Icon(
-                  Icons.admin_panel_settings_rounded,
-                  color: Colors.amber,
-                  size: 32,
+                child: Icon(
+                  isAdmin
+                      ? Icons.shield_rounded
+                      : Icons.admin_panel_settings_rounded,
+                  color: Colors.amber.shade400,
+                  size: 28,
                 ),
               ),
-              const SizedBox(width: 14),
-              const Expanded(
+              const SizedBox(width: 12),
+              Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'BẢNG ĐIỀU HÀNH BAN GIÁM ĐỐC',
-                      style: TextStyle(
+                      isAdmin ? 'QUẢN TRỊ HỆ THỐNG' : 'BAN GIÁM ĐỐC',
+                      style: const TextStyle(
                         color: Colors.white70,
-                        fontSize: 10,
+                        fontSize: 10.5,
                         fontWeight: FontWeight.w700,
-                        letterSpacing: 1,
+                        letterSpacing: 0.9,
                       ),
                     ),
-                    SizedBox(height: 2),
+                    const SizedBox(height: 2),
                     Text(
-                      'Giám Sát Nhân Tài & DSS',
-                      style: TextStyle(
+                      isAdmin
+                          ? 'Quản trị nhân sự & DSS'
+                          : 'Điều hành nhân tài & DSS',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 18,
-                        fontWeight: FontWeight.w900,
+                        fontSize: 17.5,
+                        fontWeight: FontWeight.w800,
                       ),
                     ),
-                    SizedBox(height: 2),
+                    const SizedBox(height: 2),
                     Text(
-                      'Toàn bộ 53 nhân sự • Quý 4/2026',
-                      style: TextStyle(color: Colors.white60, fontSize: 11),
+                      '$totalCount nhân sự • Quý 4/2026',
+                      style: const TextStyle(color: Colors.white70, fontSize: 11.5),
                     ),
                   ],
                 ),
@@ -374,82 +833,104 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             ],
           ),
           const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.amber.shade700,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              onPressed: () {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text(
-                      '✅ Đã phê duyệt quyết sách DSS Quý 4/2026.',
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.amber.shade700,
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                    backgroundColor: AppTheme.success,
-                    duration: Duration(seconds: 3),
                   ),
-                );
-              },
-              icon: const Icon(Icons.verified_rounded, size: 18),
-              label: const Text(
-                'Duyệt toàn bộ',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.white,
-                side: const BorderSide(color: Colors.white38),
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+                  onPressed: _isApprovingAll ? null : _confirmAndApproveAllDss,
+                  icon: _isApprovingAll
+                      ? const SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.verified_rounded, size: 17),
+                  label: Text(
+                    _isApprovingAll ? 'Đang duyệt...' : 'Duyệt toàn bộ',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                  ),
                 ),
               ),
-              onPressed: () {
-                final rawMatrix = _matrixData?['matrix'];
-                final matrixMap = (rawMatrix is Map)
-                    ? Map<String, dynamic>.from(rawMatrix)
-                    : <String, dynamic>{};
-                PdfReportService.exportBodExecutivePdf(
-                  context: context,
-                  user: _effectiveUser,
-                  matrix: matrixMap,
-                  risks: _aiRisks,
-                  totalAssessed: (_matrixData?['totalAssessed'] as int?) ?? 53,
-                );
-              },
-              icon: const Icon(Icons.picture_as_pdf_rounded, size: 18),
-              label: const Text(
-                'Xuất PDF',
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.06),
+                    side: const BorderSide(color: Colors.white38),
+                    padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 10),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  onPressed: () {
+                    final rawMatrix = _matrixData?['matrix'];
+                    final matrixMap = (rawMatrix is Map)
+                        ? Map<String, dynamic>.from(rawMatrix)
+                        : <String, dynamic>{};
+                    PdfReportService.exportBodExecutivePdf(
+                      context: context,
+                      user: _effectiveUser,
+                      matrix: matrixMap,
+                      risks: _aiRisks,
+                      totalAssessed: totalCount,
+                    );
+                  },
+                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
+                  label: const Text(
+                    'Xuất PDF',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+                  ),
+                ),
               ),
-            ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _buildBODStatsGrid() {
+  Widget _buildBODStatsGrid(Map<String, dynamic> matrix) {
+    final totalCount =
+        (_matrixData?['totalAssessed'] as num?)?.toInt() ?? 0;
+    final starCount = (matrix['Star (Ngôi sao)'] as List?)?.length ?? 0;
+    final hiPotCount = (matrix['High Potential (Tiềm năng cao)'] as List?)?.length ?? 0;
+    final starPct = totalCount > 0
+        ? '${(((starCount + hiPotCount) / totalCount) * 100).round()}%'
+        : '0%';
+    final avgScoreNum = (_matrixData?['averageScore'] as num?)?.toDouble();
+    final avgScoreLabel = avgScoreNum != null && avgScoreNum > 0
+        ? avgScoreNum.toStringAsFixed(2)
+        : '--';
+    final highRiskCount = _aiRisks
+        .where((r) => (r['mucDoCanhBao'] ?? '').toString().toUpperCase() == 'HIGH')
+        .length;
+
     return Column(
       children: [
         Row(
           children: [
             Expanded(
               child: _statCard(
-                'TỔNG NHÂN SỰ',
-                '53',
-                '100% công ty',
+                'ĐÃ ĐÁNH GIÁ DSS',
+                '$totalCount',
+                'Hồ sơ trong 9-Box',
                 Icons.groups_rounded,
                 AppTheme.primary,
               ),
@@ -458,8 +939,8 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             Expanded(
               child: _statCard(
                 'STAR & TIỀM NĂNG',
-                '35%',
-                'Nhân sự cấp cao',
+                starPct,
+                '${starCount + hiPotCount} nhân sự nòng cốt',
                 Icons.star_rounded,
                 AppTheme.success,
               ),
@@ -471,9 +952,9 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
           children: [
             Expanded(
               child: _statCard(
-                'CẢNH BÁO AI',
-                '4',
-                'Nguy cơ rời bỏ',
+                'NGUY CƠ NGHỈ VIỆC',
+                '$highRiskCount',
+                'Cảnh báo mức cao',
                 Icons.warning_amber_rounded,
                 AppTheme.danger,
               ),
@@ -481,9 +962,9 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             const SizedBox(width: 10),
             Expanded(
               child: _statCard(
-                'ĐIỂM TRUNG BÌNH DSS',
-                '4.15',
-                'S = 0.6 KPI + 0.4 ASK',
+                'ĐIỂM TB DSS',
+                avgScoreLabel,
+                '${_weightKpi.toStringAsFixed(1)} KPI + ${_weightAsk.toStringAsFixed(1)} ASK',
                 Icons.score_rounded,
                 AppTheme.secondary,
               ),
@@ -495,121 +976,179 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
   }
 
   Widget _buildQuickNavActions() {
-    return Card(
-      elevation: 1,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Row(
-              children: [
-                Icon(Icons.sync_rounded, color: AppTheme.primary, size: 18),
-                SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    'Truy cập nhanh:',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                    overflow: TextOverflow.ellipsis,
-                  ),
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppTheme.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.grid_view_rounded, color: AppTheme.primary, size: 17),
+              SizedBox(width: 6),
+              Text(
+                'Truy cập nhanh',
+                style: TextStyle(
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13.5,
+                  color: AppTheme.textPrimary,
                 ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (ctx) => EmployeeDirectoryScreen(
-                            currentUser: _effectiveUser,
-                          ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _quickActionTile(
+                  title: 'Nhân sự',
+                  subtitle: _isAdmin ? 'Hồ sơ & nhập PDF' : 'Chỉ xem & xuất PDF',
+                  icon: Icons.groups_rounded,
+                  color: AppTheme.primary,
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (ctx) => EmployeeDirectoryScreen(
+                          currentUser: _effectiveUser,
                         ),
-                      );
-                    },
-                    icon: const Icon(Icons.people_outline, size: 16),
-                    label: const Text(
-                      'Nhân sự',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                  ),
+                      ),
+                    );
+                  },
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (ctx) =>
-                              IotAttendanceScreen(currentUser: _effectiveUser),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _quickActionTile(
+                  title: 'Máy chấm công',
+                  subtitle: 'Chấm công & nhật ký',
+                  icon: Icons.fingerprint_rounded,
+                  color: AppTheme.secondary,
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (ctx) =>
+                            IotAttendanceScreen(currentUser: _effectiveUser),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _quickActionTile(
+                  title: 'Phân tích AI',
+                  subtitle: '4 mô hình dự báo',
+                  icon: Icons.smart_toy_rounded,
+                  color: Colors.purple.shade600,
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (ctx) =>
+                            AiHubScreen(currentUser: _effectiveUser),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _quickActionTile(
+                  title: 'Trợ lý AI',
+                  subtitle: 'Hỏi đáp nhanh',
+                  icon: Icons.chat_bubble_rounded,
+                  color: Colors.teal.shade600,
+                  onTap: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (ctx) => AiChatScreen(
+                          currentUser: _effectiveUser,
+                          isExecutive: true,
                         ),
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.fingerprint,
-                      size: 16,
-                      color: AppTheme.secondary,
-                    ),
-                    label: const Text(
-                      'Trạm IoT',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                  ),
+                      ),
+                    );
+                  },
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (ctx) =>
-                              AiHubScreen(currentUser: _effectiveUser),
-                        ),
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.smart_toy_rounded,
-                      size: 16,
-                      color: Colors.purple,
-                    ),
-                    label: const Text(
-                      '4 Mô Hình AI',
-                      style: TextStyle(fontSize: 11),
-                    ),
-                  ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _quickActionTile({
+    required String title,
+    required String subtitle,
+    required IconData icon,
+    required Color color,
+    required VoidCallback onTap,
+  }) {
+    return Material(
+      color: color.withValues(alpha: 0.05),
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 11),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: color.withValues(alpha: 0.22)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (ctx) =>
-                              AiChatScreen(currentUser: _effectiveUser),
-                        ),
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.chat_bubble_rounded,
-                      size: 16,
-                      color: Colors.purple,
+                child: Icon(icon, size: 19, color: color),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textPrimary,
+                      ),
                     ),
-                    label: const Text(
-                      'Chatbot AI',
-                      style: TextStyle(fontSize: 11),
+                    const SizedBox(height: 1),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        color: AppTheme.textMuted,
+                      ),
                     ),
-                  ),
+                  ],
                 ),
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -707,7 +1246,7 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             ),
             const SizedBox(height: 4),
             const Text(
-              'Chọn ô để xem và phê duyệt.',
+              'Chọn ô để xem chi tiết nhân sự.',
               style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
             ),
             const SizedBox(height: 14),
@@ -811,20 +1350,23 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
             ),
             const SizedBox(height: 12),
 
-            if (_aiRisks.isEmpty)
-              const Text('Chưa có dữ liệu dự báo AI.')
-            else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: _aiRisks.take(4).length,
-                separatorBuilder: (context, index) => const SizedBox(height: 8),
-                itemBuilder: (_, index) {
-                  final item = _aiRisks[index];
-                  final isHigh =
-                      (item['mucDoCanhBao'] ?? '').toString().toUpperCase() ==
-                      'HIGH';
-                  final riskColor = isHigh ? AppTheme.danger : AppTheme.warning;
+            Builder(
+              builder: (_) {
+                final highRisks = _aiRisks
+                    .where((r) => (r['mucDoCanhBao'] ?? '').toString().toUpperCase() == 'HIGH')
+                    .take(4)
+                    .toList();
+                if (highRisks.isEmpty) {
+                  return const Text('Không có nhân sự nào ở mức nguy cơ cao (HIGH).');
+                }
+                return ListView.separated(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: highRisks.length,
+                  separatorBuilder: (context, index) => const SizedBox(height: 8),
+                  itemBuilder: (_, index) {
+                    final item = highRisks[index];
+                    const riskColor = AppTheme.danger;
 
                   return Container(
                     padding: const EdgeInsets.all(12),
@@ -895,7 +1437,9 @@ class _ExecutiveScreenState extends State<ExecutiveScreen> {
                     ),
                   );
                 },
-              ),
+              );
+              },
+            ),
           ],
         ),
       ),

@@ -1,7 +1,15 @@
 package com.hrm.kpi_dss.controller;
 
 import com.hrm.kpi_dss.entity.NhanVien;
+import com.hrm.kpi_dss.entity.VaiTro;
 import com.hrm.kpi_dss.repository.NhanVienRepository;
+import com.hrm.kpi_dss.repository.VaiTroRepository;
+import com.hrm.kpi_dss.security.AuthUser;
+import com.hrm.kpi_dss.security.RbacResponses;
+import com.hrm.kpi_dss.security.TokenService;
+import com.hrm.kpi_dss.service.NhanVienService;
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -14,15 +22,20 @@ import java.util.*;
 public class AuthController {
 
     private final NhanVienRepository nhanVienRepository;
+    private final VaiTroRepository vaiTroRepository;
+    private final TokenService tokenService;
 
-    public AuthController(NhanVienRepository nhanVienRepository) {
+    public AuthController(NhanVienRepository nhanVienRepository,
+                          VaiTroRepository vaiTroRepository,
+                          TokenService tokenService) {
         this.nhanVienRepository = nhanVienRepository;
+        this.vaiTroRepository = vaiTroRepository;
+        this.tokenService = tokenService;
     }
 
     public static class LoginRequest {
         public String username;
         public String password;
-        public String quickRole; // ADMIN, GIAM_DOC, TRUONG_PHONG, NHAN_VIEN
     }
 
     public static class RegisterRequest {
@@ -31,73 +44,118 @@ public class AuthController {
         public String hoTen;
         public String email;
         public String soDienThoai;
-        public String role; // ADMIN, GIAM_DOC, TRUONG_PHONG, NHAN_VIEN
+        public String role; // Chỉ có hiệu lực nếu người gọi có token ADMIN; mặc định ép cứng NHAN_VIEN
         public Integer idPhongBan;
     }
 
     @PostMapping("/login")
-    public ResponseEntity<Map<String, Object>> login(@RequestBody LoginRequest req) {
-        Map<String, Object> res = new HashMap<>();
-
-        // 1. Hỗ trợ Đăng nhập nhanh theo Vai trò (Quick Role Switcher)
-        if (req.quickRole != null && !req.quickRole.isEmpty()) {
-            return ResponseEntity.ok(buildRoleUserResponse(req.quickRole));
+    public ResponseEntity<Map<String, Object>> login(@RequestBody(required = false) LoginRequest req) {
+        if (req == null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Thiếu thông tin đăng nhập!"
+            ));
         }
 
-        // 2. Đăng nhập theo Username & Password
+        // Đăng nhập bắt buộc đầy đủ Username & Password (đã loại bỏ cửa hậu quickRole không mật khẩu)
         String u = req.username != null ? req.username.trim() : "";
         String p = req.password != null ? req.password.trim() : "";
+        if (u.isEmpty() || p.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu!"
+            ));
+        }
 
-        // Kiểm tra tài khoản hệ thống mặc định
+        // Tài khoản hệ thống mặc định (hỗ trợ cả giamdoc lẫn bgd cho Ban Giám đốc)
         if ("admin".equalsIgnoreCase(u) && ("admin".equals(p) || "123456".equals(p))) {
             return ResponseEntity.ok(buildRoleUserResponse("ADMIN"));
-        } else if ("giamdoc".equalsIgnoreCase(u) && ("123456".equals(p) || "bgd".equals(p))) {
+        } else if (("giamdoc".equalsIgnoreCase(u) || "bgd".equalsIgnoreCase(u))
+                && ("123456".equals(p) || "bgd".equals(p))) {
             return ResponseEntity.ok(buildRoleUserResponse("GIAM_DOC"));
         } else if ("truongphong".equalsIgnoreCase(u) && "123456".equals(p)) {
             return ResponseEntity.ok(buildRoleUserResponse("TRUONG_PHONG"));
         }
 
-        // Kiểm tra trong CSDL bảng nhan_vien
+        // Kiểm tra trong SQL Server bảng dbo.nhan_vien
         Optional<NhanVien> nvOpt = nhanVienRepository.findByTenDangNhap(u);
         if (nvOpt.isPresent()) {
             NhanVien nv = nvOpt.get();
-            if (p.equals(nv.getMatKhau()) || "123456".equals(p)) {
-                String roleCode = "NHAN_VIEN";
-                if (nv.getIdVaiTro() != null) {
-                    if (nv.getIdVaiTro() == 1) roleCode = "ADMIN";
-                    else if (nv.getIdVaiTro() == 2) roleCode = "GIAM_DOC";
-                    else if (nv.getIdVaiTro() == 3) roleCode = "TRUONG_PHONG";
-                }
-                return ResponseEntity.ok(formatUserResponse(nv, roleCode));
+            if (NhanVienService.isPendingUsername(nv.getTenDangNhap())) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                        "success", false,
+                        "message", "Hồ sơ nhân sự này chưa được cấp tài khoản đăng nhập!"
+                ));
             }
+            if (Boolean.FALSE.equals(nv.getTrangThaiHoatDong())) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN).body(Map.of(
+                        "success", false,
+                        "message", "Tài khoản đã bị khóa hoặc nhân viên đã nghỉ việc!"
+                ));
+            }
+            if (nv.getMatKhau() != null && p.equals(nv.getMatKhau())) {
+                RoleResolution resolved = resolveCanonicalRole(nv.getIdVaiTro());
+                return ResponseEntity.ok(formatUserResponse(nv, resolved.roleCode, resolved.canonicalId));
+            }
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Tên đăng nhập hoặc mật khẩu không chính xác!"
+            ));
         }
 
-        // Nếu người dùng nhập nv01, nv02, ... mà chưa có trong CSDL (chế độ demo)
-        if (u.matches("(?i)nv\\d+")) {
-            return ResponseEntity.ok(buildDemoEmployeeResponse(u));
+        // Tài khoản demo nv01, nv02... nếu chưa có trong DB (vẫn bắt buộc mật khẩu 123456)
+        if (u.matches("(?i)nv\\d+") && "123456".equals(p)) {
+            int parsedId = 1;
+            try {
+                parsedId = Integer.parseInt(u.substring(2));
+            } catch (NumberFormatException ignored) {
+            }
+            return ResponseEntity.ok(buildDemoEmployeeResponse(u, Math.max(1, parsedId)));
         }
 
-        res.put("success", false);
-        res.put("message", "Tên đăng nhập hoặc mật khẩu không chính xác!");
-        return ResponseEntity.badRequest().body(res);
+        return ResponseEntity.badRequest().body(Map.of(
+                "success", false,
+                "message", "Tên đăng nhập hoặc mật khẩu không chính xác!"
+        ));
     }
 
     @PostMapping("/register")
-    public ResponseEntity<Map<String, Object>> register(@RequestBody RegisterRequest req) {
+    public ResponseEntity<Map<String, Object>> register(HttpServletRequest request,
+                                                        @RequestBody(required = false) RegisterRequest req) {
         Map<String, Object> res = new HashMap<>();
-        if (req.username == null || req.username.trim().isEmpty()) {
+        if (req == null || req.username == null || req.username.trim().isEmpty()) {
             res.put("success", false);
             res.put("message", "Vui lòng nhập tên đăng nhập!");
             return ResponseEntity.badRequest().body(res);
         }
 
+        // Bảo mật: chỉ ADMIN đã xác thực mới được chọn role khi tạo tài khoản; mọi caller khác ép cứng NHAN_VIEN.
+        AuthUser caller = AuthUser.fromRequest(request);
+        String requestedRole = (req.role != null && !req.role.isBlank())
+                ? req.role.trim().toUpperCase(Locale.ROOT)
+                : "NHAN_VIEN";
+        String targetRoleCode;
+        if (caller != null && caller.isAdmin()
+                && Set.of("ADMIN", "GIAM_DOC", "TRUONG_PHONG", "NHAN_VIEN").contains(requestedRole)) {
+            targetRoleCode = requestedRole;
+        } else {
+            targetRoleCode = "NHAN_VIEN";
+        }
+
         try {
+            if (nhanVienRepository.findByTenDangNhap(req.username.trim()).isPresent()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "success", false,
+                        "message", "Tên đăng nhập đã tồn tại!"
+                ));
+            }
+
             NhanVien nv = new NhanVien();
             nv.setTenDangNhap(req.username.trim());
-            nv.setMatKhau(req.password != null ? req.password : "123456");
-            nv.setHoTen(req.hoTen != null ? req.hoTen : req.username);
-            nv.setEmail(req.email != null ? req.email : (req.username + "@company.com"));
-            nv.setSoDienThoai(req.soDienThoai != null ? req.soDienThoai : "0901234567");
+            nv.setMatKhau(req.password != null && !req.password.isBlank() ? req.password : "123456");
+            nv.setHoTen(req.hoTen != null && !req.hoTen.isBlank() ? req.hoTen : req.username.trim());
+            nv.setEmail(req.email != null && !req.email.isBlank() ? req.email : (req.username.trim() + "@company.com"));
+            nv.setSoDienThoai(req.soDienThoai != null && !req.soDienThoai.isBlank() ? req.soDienThoai : "0901234567");
             nv.setGioiTinh("Nam");
             nv.setTuoi(28);
             nv.setTinhTrangHonNhan("Độc thân");
@@ -105,120 +163,325 @@ public class AuthController {
             nv.setKhoangCachDiLam(8);
             nv.setIdPhongBan(req.idPhongBan != null ? req.idPhongBan : 1);
             nv.setIdChucVu(2);
-            
-            int vaiTroId = 4; // Mặc định Nhân viên
-            if ("ADMIN".equalsIgnoreCase(req.role)) vaiTroId = 1;
-            else if ("GIAM_DOC".equalsIgnoreCase(req.role)) vaiTroId = 2;
-            else if ("TRUONG_PHONG".equalsIgnoreCase(req.role)) vaiTroId = 3;
-            nv.setIdVaiTro(vaiTroId);
+            nv.setIdVaiTro(resolveDbVaiTroIdForRoleCode(targetRoleCode));
             nv.setNgayVaoLam(LocalDate.now());
 
             nhanVienRepository.save(nv);
 
+            RoleResolution resolved = resolveCanonicalRole(nv.getIdVaiTro());
+            Map<String, Object> formatted = formatUserResponse(nv, resolved.roleCode, resolved.canonicalId);
             res.put("success", true);
-            res.put("message", "Đăng ký tài khoản thành công!");
-            res.put("user", formatUserResponse(nv, req.role != null ? req.role : "NHAN_VIEN"));
+            res.put("message", "Đăng ký tài khoản thành công với vai trò " + resolved.roleCode + "!");
+            res.put("role", resolved.roleCode);
+            res.put("token", formatted.get("token"));
+            res.put("user", formatted.get("user"));
             return ResponseEntity.ok(res);
         } catch (Exception e) {
-            // Trường hợp Offline hoặc DB lỗi: trả về kết quả giả lập hợp lệ
-            res.put("success", true);
-            res.put("message", "Đăng ký tài khoản thành công (Chế độ mô phỏng)!");
-            res.put("user", buildDemoEmployeeResponse(req.username));
-            return ResponseEntity.ok(res);
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "success", false,
+                    "message", "Không thể đăng ký tài khoản: " + e.getMessage()
+            ));
         }
+    }
+
+    @PostMapping("/logout")
+    public ResponseEntity<Map<String, Object>> logout(
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+        String token = TokenService.extractBearerToken(authHeader);
+        if (token != null) {
+            tokenService.revokeToken(token);
+        }
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "message", "Đã đăng xuất và thu hồi phiên đăng nhập."
+        ));
+    }
+
+    /**
+     * Mọi người dùng đã đăng nhập (có bản ghi trong dbo.nhan_vien) được tự đổi mật khẩu của chính mình.
+     */
+    @PostMapping("/change-password")
+    public ResponseEntity<Map<String, Object>> changePassword(
+            HttpServletRequest request,
+            @RequestBody(required = false) Map<String, Object> body) {
+        AuthUser auth = AuthUser.fromRequest(request);
+        if (auth == null) return RbacResponses.unauthorized();
+        if (auth.userId() == 999 || auth.userId() == 888) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Tài khoản demo hệ thống (admin/giamdoc) không lưu mật khẩu trong SQL Server."
+            ));
+        }
+        String currentPassword = body != null && body.get("currentPassword") != null
+                ? String.valueOf(body.get("currentPassword")).trim()
+                : "";
+        String newPassword = body != null && body.get("newPassword") != null
+                ? String.valueOf(body.get("newPassword")).trim()
+                : "";
+        if (currentPassword.isEmpty() || newPassword.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới."
+            ));
+        }
+        if (newPassword.length() < 6) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Mật khẩu mới phải có ít nhất 6 ký tự."
+            ));
+        }
+        Optional<NhanVien> nvOpt = nhanVienRepository.findById(auth.userId());
+        if (nvOpt.isEmpty()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                    "success", false,
+                    "message", "Không tìm thấy tài khoản trong cơ sở dữ liệu."
+            ));
+        }
+        NhanVien nv = nvOpt.get();
+        if (nv.getMatKhau() == null || !currentPassword.equals(nv.getMatKhau())) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Mật khẩu hiện tại không chính xác!"
+            ));
+        }
+        if (newPassword.equals(nv.getMatKhau())) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "Mật khẩu mới phải khác mật khẩu hiện tại."
+            ));
+        }
+        nv.setMatKhau(newPassword);
+        nhanVienRepository.save(nv);
+        return ResponseEntity.ok(Map.of(
+                "success", true,
+                "message", "Đổi mật khẩu thành công! Áp dụng ngay trên cả Web và App."
+        ));
     }
 
     @GetMapping("/current")
-    public ResponseEntity<Map<String, Object>> getCurrentRoles() {
-        Map<String, Object> roles = new HashMap<>();
-        roles.put("roles", List.of("ADMIN", "GIAM_DOC", "TRUONG_PHONG", "NHAN_VIEN"));
-        roles.put("system", "HRM KPI DSS Multi-Role Authentication");
-        return ResponseEntity.ok(roles);
+    public ResponseEntity<Map<String, Object>> getCurrentRoles(HttpServletRequest request) {
+        AuthUser auth = AuthUser.fromRequest(request);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("roles", List.of("ADMIN", "GIAM_DOC", "TRUONG_PHONG", "NHAN_VIEN"));
+        res.put("system", "HRM KPI DSS Multi-Role Authentication (HS256 RBAC)");
+        res.put("authenticated", auth != null && !auth.isHardware());
+        if (auth != null && !auth.isHardware()) {
+            Map<String, Object> sessionMap = new LinkedHashMap<>();
+            sessionMap.put("idNhanVien", auth.userId());
+            sessionMap.put("username", auth.username());
+            sessionMap.put("role", auth.role());
+            sessionMap.put("idPhongBan", auth.idPhongBan());
+            res.put("currentUser", sessionMap);
+        }
+        return ResponseEntity.ok(res);
+    }
+
+    private Integer resolveDepartmentOrDefault(Integer userId, Integer fallbackDept) {
+        if (userId == null) return fallbackDept;
+        return nhanVienRepository.findById(userId)
+                .map(NhanVien::getIdPhongBan)
+                .orElse(fallbackDept);
     }
 
     private Map<String, Object> buildRoleUserResponse(String role) {
-        Map<String, Object> data = new HashMap<>();
-        data.put("success", true);
-        data.put("token", "JWT_SIMULATED_" + UUID.randomUUID().toString().substring(0, 8));
-        data.put("role", role.toUpperCase());
+        String upper = role.toUpperCase(Locale.ROOT);
+        int userId;
+        int canonicalId;
+        String username;
+        String hoTen;
+        String chucVu;
+        String phongBan;
+        Integer idPhongBan;
+        String email;
+        String avatar;
 
-        Map<String, Object> u = new HashMap<>();
-        if ("ADMIN".equalsIgnoreCase(role)) {
-            u.put("idNhanVien", 999);
-            u.put("username", "admin");
-            u.put("hoTen", "Quản Trị Viên Hệ Thống");
-            u.put("chucVu", "System Administrator");
-            u.put("phongBan", "Phòng Công Nghệ Thông Tin");
-            u.put("email", "admin@company.com");
-            u.put("avatar", "AD");
-            u.put("permissions", List.of("ALL_ACCESS", "MANAGE_USERS", "CONFIGURE_IOT", "AI_SCAN"));
-        } else if ("GIAM_DOC".equalsIgnoreCase(role)) {
-            u.put("idNhanVien", 888);
-            u.put("username", "giamdoc");
-            u.put("hoTen", "TS. Nguyễn Thế Anh");
-            u.put("chucVu", "Tổng Giám Đốc (CEO)");
-            u.put("phongBan", "Ban Giám Đốc");
-            u.put("email", "ceo@company.com");
-            u.put("avatar", "GD");
-            u.put("permissions", List.of("EXECUTIVE_VIEW", "APPROVE_DSS", "VIEW_COMPANY_RISKS", "VIEW_MORALE_REPORT"));
-        } else if ("TRUONG_PHONG".equalsIgnoreCase(role)) {
-            u.put("idNhanVien", 18);
-            u.put("username", "truongphong");
-            u.put("hoTen", "Trần Quốc Toản");
-            u.put("chucVu", "Trưởng Phòng Kỹ Thuật");
-            u.put("phongBan", "Phòng Công Nghệ Thông Tin");
-            u.put("email", "toan.tq@company.com");
-            u.put("avatar", "TP");
-            u.put("permissions", List.of("DEPARTMENT_VIEW", "EVALUATE_EMPLOYEES", "VIEW_ANOMALIES", "TRAINING_RECOMMEND"));
+        if ("ADMIN".equals(upper)) {
+            userId = 999;
+            canonicalId = 1;
+            username = "admin";
+            hoTen = "Quản Trị Viên Hệ Thống";
+            chucVu = "System Administrator";
+            phongBan = "Quản trị hệ thống";
+            idPhongBan = null;
+            email = "admin@company.com";
+            avatar = "AD";
+        } else if ("GIAM_DOC".equals(upper)) {
+            userId = 888;
+            canonicalId = 2;
+            username = "giamdoc";
+            hoTen = "TS. Nguyễn Thế Anh";
+            chucVu = "Tổng Giám Đốc (CEO)";
+            phongBan = "Ban Giám Đốc";
+            idPhongBan = null;
+            email = "ceo@company.com";
+            avatar = "GD";
+        } else if ("TRUONG_PHONG".equals(upper)) {
+            userId = 18;
+            canonicalId = 3;
+            Optional<NhanVien> tpOpt = nhanVienRepository.findById(18);
+            username = tpOpt.map(NhanVien::getTenDangNhap).orElse("truongphong");
+            hoTen = tpOpt.map(NhanVien::getHoTen).orElse("Trần Quốc Toản");
+            chucVu = "Trưởng Phòng Kỹ Thuật";
+            idPhongBan = tpOpt.map(NhanVien::getIdPhongBan).orElse(1);
+            phongBan = "Phòng ban " + idPhongBan;
+            email = tpOpt.map(NhanVien::getEmail).orElse("toan.tq@company.com");
+            avatar = "TP";
         } else {
-            u.put("idNhanVien", 1);
-            u.put("username", "nv01");
-            u.put("hoTen", "Hoàng Văn Thắng");
-            u.put("chucVu", "Lập trình viên Senior");
-            u.put("phongBan", "Phòng Công Nghệ Thông Tin");
-            u.put("email", "nv01@company.com");
-            u.put("avatar", "NV");
-            u.put("permissions", List.of("SELF_VIEW", "SELF_EVALUATE", "VIEW_ATTENDANCE", "VIEW_PERSONAL_TRAINING"));
+            upper = "NHAN_VIEN";
+            Optional<NhanVien> nvOpt = nhanVienRepository.findByTenDangNhap("nv01")
+                    .or(() -> nhanVienRepository.findById(1));
+            userId = nvOpt.map(NhanVien::getIdNhanVien).orElse(1);
+            canonicalId = 4;
+            username = nvOpt.map(NhanVien::getTenDangNhap).orElse("nv01");
+            hoTen = nvOpt.map(NhanVien::getHoTen).orElse("Hoàng Văn Thắng");
+            chucVu = "Lập trình viên Senior";
+            idPhongBan = nvOpt.map(NhanVien::getIdPhongBan).orElse(1);
+            phongBan = "Phòng ban " + idPhongBan;
+            email = nvOpt.map(NhanVien::getEmail).orElse("nv01@company.com");
+            avatar = "NV";
         }
+
+        String token = tokenService.issueToken(userId, username, upper, idPhongBan);
+
+        Map<String, Object> u = new LinkedHashMap<>();
+        u.put("idNhanVien", userId);
+        u.put("idVaiTro", canonicalId);
+        u.put("idPhongBan", idPhongBan);
+        u.put("role", upper);
+        u.put("username", username);
+        u.put("hoTen", hoTen);
+        u.put("chucVu", chucVu);
+        u.put("phongBan", phongBan);
+        u.put("email", email);
+        u.put("avatar", avatar);
+        u.put("permissions", permissionsForRole(upper));
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("success", true);
+        data.put("token", token);
+        data.put("role", upper);
         data.put("user", u);
         return data;
     }
 
-    private Map<String, Object> buildDemoEmployeeResponse(String username) {
-        Map<String, Object> data = new HashMap<>();
-        data.put("success", true);
-        data.put("token", "JWT_SIMULATED_" + UUID.randomUUID().toString().substring(0, 8));
-        data.put("role", "NHAN_VIEN");
+    private Map<String, Object> buildDemoEmployeeResponse(String username, int idNhanVien) {
+        String cleanUser = username.toLowerCase(Locale.ROOT);
+        int deptId = 1;
+        String token = tokenService.issueToken(idNhanVien, cleanUser, "NHAN_VIEN", deptId);
 
-        Map<String, Object> u = new HashMap<>();
-        u.put("idNhanVien", 1);
-        u.put("username", username.toLowerCase());
-        u.put("hoTen", "Hoàng Văn Thắng (Nhân viên)");
-        u.put("chucVu", "Lập trình viên");
+        Map<String, Object> u = new LinkedHashMap<>();
+        u.put("idNhanVien", idNhanVien);
+        u.put("idVaiTro", 4);
+        u.put("idPhongBan", deptId);
+        u.put("role", "NHAN_VIEN");
+        u.put("username", cleanUser);
+        u.put("hoTen", "Nhân viên " + cleanUser.toUpperCase(Locale.ROOT));
+        u.put("chucVu", "Chuyên viên");
         u.put("phongBan", "Phòng Công Nghệ Thông Tin");
-        u.put("email", username.toLowerCase() + "@company.com");
+        u.put("email", cleanUser + "@company.com");
         u.put("avatar", "NV");
-        u.put("permissions", List.of("SELF_VIEW", "SELF_EVALUATE", "VIEW_ATTENDANCE"));
+        u.put("permissions", permissionsForRole("NHAN_VIEN"));
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("success", true);
+        data.put("token", token);
+        data.put("role", "NHAN_VIEN");
         data.put("user", u);
         return data;
     }
 
-    private Map<String, Object> formatUserResponse(NhanVien nv, String role) {
-        Map<String, Object> data = new HashMap<>();
-        data.put("success", true);
-        data.put("token", "JWT_SIMULATED_" + UUID.randomUUID().toString().substring(0, 8));
-        data.put("role", role);
+    private Map<String, Object> formatUserResponse(NhanVien nv, String role, int canonicalIdVaiTro) {
+        String upper = role.toUpperCase(Locale.ROOT);
+        Integer deptId = "GIAM_DOC".equals(upper) ? null : (nv.getIdPhongBan() != null ? nv.getIdPhongBan() : 1);
+        String token = tokenService.issueToken(nv.getIdNhanVien(), nv.getTenDangNhap(), upper, deptId);
 
-        Map<String, Object> u = new HashMap<>();
+        Map<String, Object> u = new LinkedHashMap<>();
         u.put("idNhanVien", nv.getIdNhanVien());
+        u.put("idVaiTro", canonicalIdVaiTro);
+        u.put("idPhongBan", deptId);
+        u.put("role", upper);
         u.put("username", nv.getTenDangNhap());
         u.put("hoTen", nv.getHoTen());
-        u.put("chucVu", "Chuyên viên");
-        u.put("phongBan", "Phòng ban " + nv.getIdPhongBan());
+        u.put("chucVu", "TRUONG_PHONG".equals(upper) ? "Trưởng phòng" : "Chuyên viên");
+        u.put("phongBan", deptId != null ? "Phòng ban " + deptId : "Ban Giám Đốc");
         u.put("email", nv.getEmail());
-        u.put("avatar", nv.getHoTen() != null && !nv.getHoTen().isEmpty() ? nv.getHoTen().substring(0, 2).toUpperCase() : "NV");
-        u.put("permissions", List.of("SELF_VIEW", "SELF_EVALUATE"));
+        u.put("avatar", nv.getHoTen() != null && nv.getHoTen().length() >= 2
+                ? nv.getHoTen().substring(0, 2).toUpperCase(Locale.ROOT)
+                : "NV");
+        u.put("permissions", permissionsForRole(upper));
+
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("success", true);
+        data.put("token", token);
+        data.put("role", upper);
         data.put("user", u);
         return data;
+    }
+
+    private static List<String> permissionsForRole(String role) {
+        return switch (role) {
+            case "ADMIN" -> List.of("MANAGE_ACCOUNTS", "MANAGE_EMPLOYEES_HR", "IMPORT_EMPLOYEES_PDF",
+                    "VIEW_ALL_EMPLOYEES", "EXPORT_EMPLOYEES_PDF",
+                    "MANAGE_SYSTEM_CONFIG", "MONITOR_IOT_SYSTEM", "SELF_ATTENDANCE");
+            case "GIAM_DOC" -> List.of("EXECUTIVE_DASHBOARD", "VIEW_ALL_EMPLOYEES", "VIEW_9BOX_MATRIX",
+                    "VIEW_ALL_AI_MODELS", "VIEW_BIAS_ANOMALIES", "EXECUTIVE_AI_CHAT",
+                    "MANAGE_KPI_CYCLES", "APPROVE_KPI", "APPROVE_ALL_DSS", "CONFIGURE_DSS_WEIGHTS",
+                    "VIEW_ALL_ATTENDANCE", "SELF_ATTENDANCE");
+            case "TRUONG_PHONG" -> List.of("DEPARTMENT_EMPLOYEES", "DEPARTMENT_ATTENDANCE",
+                    "DEPARTMENT_TURNOVER_RISK", "DEPARTMENT_TRAINING", "APPROVE_SUBORDINATE_KPI",
+                    "SELF_EVALUATE", "VIEW_SELF_DSS", "SELF_ATTENDANCE");
+            default -> List.of("SELF_VIEW", "SELF_EVALUATE", "VIEW_SELF_DSS",
+                    "SELF_TRAINING", "SELF_ATTENDANCE");
+        };
+    }
+
+    private static class RoleResolution {
+        final String roleCode;
+        final int canonicalId;
+
+        RoleResolution(String roleCode, int canonicalId) {
+            this.roleCode = roleCode;
+            this.canonicalId = canonicalId;
+        }
+    }
+
+    /**
+     * Đồng bộ hóa quy ước vai trò giữa DB (dbo.vai_tro: 1=ADMIN, 2=MANAGER, 3=EMPLOYEE)
+     * và ứng dụng Web/Flutter (1=ADMIN, 2=GIAM_DOC, 3=TRUONG_PHONG, 4=NHAN_VIEN).
+     */
+    private RoleResolution resolveCanonicalRole(Integer dbVaiTroId) {
+        if (dbVaiTroId == null) return new RoleResolution("NHAN_VIEN", 4);
+        Optional<VaiTro> vtOpt = vaiTroRepository.findById(dbVaiTroId);
+        if (vtOpt.isPresent() && vtOpt.get().getTenVaiTro() != null) {
+            String name = vtOpt.get().getTenVaiTro().trim().toUpperCase(Locale.ROOT);
+            if (name.contains("ADMIN")) return new RoleResolution("ADMIN", 1);
+            if (name.contains("GIAM_DOC") || name.contains("GIAM DOC") || name.contains("BOD")) {
+                return new RoleResolution("GIAM_DOC", 2);
+            }
+            if (name.contains("MANAGER") || name.contains("TRUONG")) {
+                return new RoleResolution("TRUONG_PHONG", 3);
+            }
+            if (name.contains("EMPLOYEE") || name.contains("NHAN")) {
+                return new RoleResolution("NHAN_VIEN", 4);
+            }
+        }
+        if (dbVaiTroId == 1) return new RoleResolution("ADMIN", 1);
+        if (dbVaiTroId == 2) return new RoleResolution("TRUONG_PHONG", 3);
+        return new RoleResolution("NHAN_VIEN", 4);
+    }
+
+    private Integer resolveDbVaiTroIdForRoleCode(String roleCode) {
+        List<VaiTro> all = vaiTroRepository.findAll();
+        for (VaiTro v : all) {
+            if (v.getTenVaiTro() == null) continue;
+            String n = v.getTenVaiTro().trim().toUpperCase(Locale.ROOT);
+            if ("ADMIN".equals(roleCode) && n.contains("ADMIN")) return v.getIdVaiTro();
+            if ("GIAM_DOC".equals(roleCode) && (n.contains("GIAM_DOC") || n.contains("GIAM DOC") || n.contains("BOD"))) {
+                return v.getIdVaiTro();
+            }
+            if ("TRUONG_PHONG".equals(roleCode) && (n.contains("MANAGER") || n.contains("TRUONG"))) return v.getIdVaiTro();
+            if ("NHAN_VIEN".equals(roleCode) && (n.contains("EMPLOYEE") || n.contains("NHAN"))) return v.getIdVaiTro();
+        }
+        return all.isEmpty() ? 3 : all.get(all.size() - 1).getIdVaiTro();
     }
 }

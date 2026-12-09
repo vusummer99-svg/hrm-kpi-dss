@@ -14,13 +14,16 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 import os
 import re
+import hmac
 import math
+import unicodedata
 import joblib
 import numpy as np
 import pandas as pd
 from typing import List, Optional, Dict, Any
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sklearn.neighbors import NearestNeighbors
 from sklearn.ensemble import IsolationForest
@@ -31,6 +34,25 @@ app = FastAPI(
     description="Microservice 4 mô hình AI: Turnover (Random Forest), Training (KNN), Anomaly (Isolation Forest), Sentiment (NLP)",
     version="2.0.0"
 )
+
+INTERNAL_SERVICE_KEY = os.getenv("HRM_AI_INTERNAL_KEY", "HRM_AI_INTERNAL_SECRET_2026").strip()
+
+# Xác thực nội bộ bắt buộc giữa Spring Boot và FastAPI (chặn truy cập vòng trực tiếp cổng 8000)
+@app.middleware("http")
+async def verify_internal_service_key(request: Request, call_next):
+    if request.method == "OPTIONS" or request.url.path == "/":
+        return await call_next(request)
+    provided_key = (request.headers.get("X-Internal-Service-Key") or "").strip()
+    if not provided_key or not hmac.compare_digest(provided_key, INTERNAL_SERVICE_KEY):
+        return JSONResponse(
+            status_code=401,
+            content={
+                "success": False,
+                "error": "UNAUTHORIZED",
+                "detail": "Thiếu hoặc sai header nội bộ X-Internal-Service-Key.",
+            },
+        )
+    return await call_next(request)
 
 # Cấu hình CORS
 app.add_middleware(
@@ -580,34 +602,117 @@ class ChatAssistantRequest(BaseModel):
     message: str = ""
     id_nhan_vien: Optional[int] = None
     ho_ten: Optional[str] = "Nhân viên"
-    is_executive: Optional[bool] = True
+    is_executive: Optional[bool] = False
+
+def normalize_vi(text: str) -> str:
+    s = (text or "").strip().lower()
+    s = s.replace("đ", "d")
+    s = unicodedata.normalize("NFD", s)
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _has_phrase(norm: str, phrases: List[str]) -> bool:
+    return any(p in norm for p in phrases)
+
+
+def _has_word(norm: str, words: List[str]) -> bool:
+    tokens = re.findall(r"[a-z0-9]+", norm)
+    return any(w in tokens for w in words)
+
 
 @app.post("/chat")
 def chat_assistant_endpoint(req: ChatAssistantRequest):
-    query = (req.message or "").strip().lower()
-    
-    is_turnover = any(k in query for k in ["nghỉ việc", "nghi viec", "rời bỏ", "roi bo", "nguy cơ", "nguy co", "rủi ro", "rui ro", "turnover", "giữ chân", "random forest"])
-    is_training = any(k in query for k in ["đào tạo", "dao tao", "khóa học", "khoa hoc", "kỹ năng", "ky nang", "năng lực", "nang luc", "knn"])
-    is_anomaly = any(k in query for k in ["thiên vị", "thien vi", "trù dập", "tru dap", "bất thường", "bat thuong", "chênh lệch", "isolation forest", "cờ đỏ"])
-    is_sentiment = any(k in query for k in ["cảm xúc", "cam xuc", "tâm tư", "tam tu", "tinh thần", "tinh than", "hài lòng", "áp lực", "quá tải", "nlp"])
-    is_overview = any(k in query for k in ["tổng quan", "tong quan", "toàn công ty", "báo cáo", "tóm tắt", "9-box"])
+    raw_query = (req.message or "").strip()
+    norm = normalize_vi(raw_query)
 
-    # RBAC Security: Chặn nhân viên xem rủi ro nghỉ việc & cờ đỏ thiên vị
-    if not req.is_executive and (is_turnover or is_anomaly or is_overview):
+    is_greeting = (
+        not norm
+        or _has_phrase(norm, [
+            "xin chao", "chao ban", "chao ad", "chao bot", "chao ai",
+            "ban la ai", "ban lam duoc gi", "giup toi", "ho tro gi", "co the hoi gi"
+        ])
+        or _has_word(norm, ["chao", "hello", "hi", "hey", "alo"])
+    )
+    is_thanks = _has_phrase(norm, ["cam on", "thank", "thanks", "cam on ban", "cam on nhieu"]) or _has_word(norm, ["tks", "ty"])
+    is_goodbye = _has_phrase(norm, ["tam biet", "hen gap lai", "goodbye"]) or _has_word(norm, ["bye"])
+
+    is_turnover = _has_phrase(norm, [
+        "nghi viec", "thoi viec", "bo viec", "roi bo", "nguy co nghi", "nguy co roi",
+        "rui ro nghi", "rui ro nhan su", "du bao nghi", "du bao rui ro", "ty le nghi",
+        "turnover", "attrition", "giu chan", "random forest"
+    ])
+    is_training = _has_phrase(norm, [
+        "dao tao", "khoa hoc", "ky nang", "nang luc", "khoang trong ask",
+        "lo hong", "hoc tap", "nang cao ask", "boi duong", "knn"
+    ])
+    is_anomaly = _has_phrase(norm, [
+        "thien vi", "tru dap", "bat thuong", "chenh lech diem", "lech diem",
+        "co do", "red flag", "isolation forest", "isolation", "phuc tra",
+        "khong cong bang", "cong bang danh gia", "cong bang trong danh gia"
+    ])
+    is_sentiment = _has_phrase(norm, [
+        "cam xuc", "tam tu", "tinh than", "hai long", "ap luc", "qua tai",
+        "stress", "buc xuc", "met moi", "phan hoi 360", "khao sat", "nlp"
+    ])
+    is_nine_box = _has_phrase(norm, [
+        "9-box", "9 box", "nine box", "ngoi sao", "star performer", "nhom star",
+        "nhom stars", "thang tien", "thang chuc", "lo trinh", "tang luong",
+        "bo nhiem", "nhan tai", "high potential"
+    ])
+    is_kpi_guide = _has_phrase(norm, [
+        "kpi", "ask", "dss", "dat chuan", "tieu chi danh gia", "tu danh gia",
+        "cach tinh diem", "cong thuc danh gia", "diem tong hop", "cai thien diem",
+        "hieu suat", "xep loai", "chuan kpi", "huong dan kpi"
+    ])
+    is_attendance = _has_phrase(norm, [
+        "cham cong", "may cham cong", "chuyen can", "gio giac", "gio lam viec",
+        "di muon", "di tre", "check-in", "check in", "check-out", "check out",
+        "ky luat", "quet the", "nghi phep", "nghi khong phep", "iot", "wokwi", "esp32"
+    ])
+    is_overview = _has_phrase(norm, [
+        "tong quan", "toan cong ty", "tinh hinh cong ty", "tinh hinh nhan su",
+        "bao cao dieu hanh", "bao cao tong quan", "bao cao nhan su",
+        "tom tat dieu hanh", "tom tat tinh hinh", "quy mo nhan su",
+        "bao nhieu nhan vien", "tong so nhan vien"
+    ])
+
+    exec_suggestions = [
+        "Ai có nguy cơ nghỉ việc cao nhất?",
+        "Gợi ý khóa học cho nhân viên",
+        "Kiểm tra thiên vị / trù dập điểm",
+        "Đánh giá cảm xúc & sức khỏe tinh thần",
+        "Tóm tắt tình hình công ty hôm nay",
+    ]
+    emp_suggestions = [
+        "Gợi ý khóa đào tạo cho tôi",
+        "Hướng dẫn cách đạt chuẩn KPI",
+        "Quy định chấm công",
+        "Bí quyết đạt nhóm Ngôi Sao 9-Box",
+    ]
+
+    # RBAC Security: Chặn non-executive xem rủi ro nghỉ việc, thiên vị, cảm xúc & tổng quan toàn công ty
+    if not req.is_executive and (
+        is_turnover
+        or is_anomaly
+        or is_sentiment
+        or (is_overview and not is_nine_box and not is_kpi_guide and not is_attendance)
+    ):
         reply = (
-            "🔒 **[BẢO MẬT PHÂN QUYỀN NHÂN SỰ - RBAC]**\n\n"
-            "Dữ liệu về **Dự Báo Rủi Ro Nghỉ Việc**, **Thiên Vị Đánh Giá** và **Điều Hành Toàn Công Ty** "
-            "thuộc phạm vi bảo mật của **Ban Giám Đốc & Quản Lý Cấp Cao**.\n\n"
-            "Với vai trò Nhân Sự, bạn có thể hỏi tôi về:\n"
-            "• 🎓 Khóa đào tạo gợi ý bù đắp kỹ năng (KNN)\n"
-            "• 📝 Hướng dẫn cách đạt chuẩn KPI & cải thiện ASK\n"
-            "• ⏱️ Quy định chấm công IoT"
+            "🔒 **[BẢO MẬT PHÂN QUYỀN - RBAC]**\n\n"
+            "Dữ liệu về **Dự báo rủi ro nghỉ việc**, **Kiểm tra thiên vị đánh giá**, **Phân tích cảm xúc / tinh thần toàn công ty** và **Báo cáo điều hành toàn công ty** "
+            "thuộc phạm vi bảo mật của **Ban Giám Đốc & Quản lý cấp cao**.\n\n"
+            "Với vai trò nhân viên, bạn có thể hỏi tôi về:\n"
+            "• 🎓 Khóa đào tạo gợi ý nâng cao kỹ năng (KNN)\n"
+            "• 📝 Hướng dẫn đạt chuẩn KPI & cải thiện ASK\n"
+            "• ⏱️ Quy định chấm công & điểm chuyên cần\n"
+            "• ⭐ Lộ trình đạt nhóm Ngôi Sao 9-Box"
         )
         return {
             "reply": reply,
             "modelType": "SECURITY_RESTRICTED",
             "modelName": "RBAC Security Guard",
-            "suggestions": ["🎓 Gợi ý khóa học cho tôi", "📝 Hướng dẫn chuẩn KPI", "⏱️ Quy định chấm công IoT"]
+            "suggestions": emp_suggestions,
         }
 
     if is_turnover:
@@ -616,19 +721,19 @@ def chat_assistant_endpoint(req: ChatAssistantRequest):
             "Hệ thống AI đã quét và nhận diện các nguy cơ rời bỏ hàng đầu:\n"
             "1. **Nguyễn Thị Mai** (Nguy cơ: `85.0%` - Đỏ) - Nguyên nhân: Làm thêm giờ quá tải (>25h/tháng), 3 năm chưa thăng tiến.\n"
             "2. **Đặng Văn Long** (Nguy cơ: `78.2%` - Đỏ) - Nguyên nhân: Quãng đường đi làm xa (28km), lương chưa cạnh tranh.\n\n"
-            "💡 **Đề xuất giữ chân:** HR cần tổ chức gặp gỡ 1-on-1, rà soát tăng lương và áp dụng chính sách Hybrid Working."
+            "💡 **Đề xuất giữ chân:** HR cần tổ chức gặp gỡ 1-on-1, rà soát tăng lương và áp dụng chính sách làm việc linh hoạt."
         )
         return {
             "reply": reply,
             "modelType": "TURNOVER",
             "modelName": "Random Forest Classifier",
-            "suggestions": ["🎓 Gợi ý khóa học cho nhân sự", "🚩 Soi thiên vị trong đánh giá", "📊 Tóm tắt điều hành"]
+            "suggestions": ["Gợi ý khóa học cho nhân sự", "Kiểm tra thiên vị chấm điểm", "Tóm tắt điều hành"],
         }
-    elif any(k in query for k in ["đào tạo", "dao tao", "khóa học", "khoa hoc", "kỹ năng", "ky nang", "năng lực", "nang luc", "knn"]):
+    elif is_training:
         reply = (
             "🎓 **[MÔ HÌNH 2: KNN - GỢI Ý ĐÀO TẠO CÁ NHÂN HÓA]**\n\n"
-            f"Dựa trên khoảng trống năng lực (Competency Gap) của **{req.ho_ten or 'Nhân viên'}**:\n"
-            "• **Khoảng trống ASK:** `1.8 điểm` (Thiếu hụt Kỹ năng Chuyên môn & Kỹ năng Mềm)\n\n"
+            f"Dựa trên khoảng trống năng lực (ASK) của **{req.ho_ten or 'Nhân viên'}**:\n"
+            "• **Khoảng trống ASK:** `1.8 điểm` (Thiếu hụt Kỹ năng chuyên môn & Kỹ năng mềm)\n\n"
             "**Top 3 khóa học phù hợp nhất (Thuật toán K-Nearest Neighbors):**\n"
             "1. 📘 **Kỹ năng Lập trình Thực chiến & Tối ưu SQL** (Độ phù hợp: `94.5%`) - 32 giờ\n"
             "2. 📗 **Nghệ thuật Giao tiếp & Thuyết trình Thuyết phục** (Độ phù hợp: `89.2%`) - 24 giờ\n"
@@ -638,9 +743,9 @@ def chat_assistant_endpoint(req: ChatAssistantRequest):
             "reply": reply,
             "modelType": "TRAINING",
             "modelName": "K-Nearest Neighbors (KNN)",
-            "suggestions": ["🎯 Ai có nguy cơ nghỉ việc?", "🚩 Soi thiên vị chấm điểm", "💬 Đo sức khỏe tinh thần"]
+            "suggestions": exec_suggestions[:3] if req.is_executive else emp_suggestions[1:],
         }
-    elif any(k in query for k in ["thiên vị", "thien vi", "trù dập", "tru dap", "bất thường", "bat thuong", "chênh lệch", "isolation forest", "cờ đỏ"]):
+    elif is_anomaly:
         reply = (
             "🚩 **[MÔ HÌNH 3: ISOLATION FOREST - PHÁT HIỆN BẤT THƯỜNG & THIÊN VỊ]**\n\n"
             "Thuật toán Isolation Forest phát hiện 2 trường hợp cờ đỏ cần lưu ý:\n"
@@ -652,10 +757,10 @@ def chat_assistant_endpoint(req: ChatAssistantRequest):
             "reply": reply,
             "modelType": "ANOMALY",
             "modelName": "Isolation Forest",
-            "suggestions": ["🎯 Xem nguy cơ nghỉ việc", "🎓 Gợi ý khóa học", "📊 Báo cáo tổng quan"]
+            "suggestions": ["Ai có nguy cơ nghỉ việc cao nhất?", "Gợi ý khóa học cho nhân viên", "Báo cáo tổng quan"],
         }
-    elif any(k in query for k in ["cảm xúc", "cam xuc", "tâm tư", "tam tu", "tinh thần", "tinh than", "hài lòng", "áp lực", "quá tải", "nlp"]):
-        label, score, kws = analyze_single_text(req.message)
+    elif is_sentiment:
+        label, score, kws = analyze_single_text(raw_query)
         reply = (
             "💬 **[MÔ HÌNH 4: NLP - PHÂN TÍCH CẢM XÚC PHẢN HỒI 360 ĐỘ]**\n\n"
             f"• **Sắc thái NLP nhận diện:** `{label}` (Điểm cảm xúc: `{score}`)\n"
@@ -667,11 +772,11 @@ def chat_assistant_endpoint(req: ChatAssistantRequest):
             "reply": reply,
             "modelType": "SENTIMENT",
             "modelName": "NLP Sentiment Analysis",
-            "suggestions": ["🎯 Ai nguy cơ nghỉ việc vì áp lực?", "🎓 Khóa học giảm stress", "📊 Tóm tắt điều hành"]
+            "suggestions": ["Ai có nguy cơ nghỉ việc cao nhất?", "Gợi ý khóa học cho nhân viên", "Tóm tắt điều hành"] if req.is_executive else emp_suggestions,
         }
-    elif any(k in query for k in ["tổng quan", "tong quan", "toàn công ty", "báo cáo", "tóm tắt", "9-box"]):
+    elif is_overview:
         reply = (
-            "📊 **[BÁO CÁO ĐIỀU HÀNH TỔNG QUAN - TRỢ LÝ AI & DSS]**\n\n"
+            "📊 **[BÁO CÁO ĐIỀU HÀNH TỔNG QUAN - AI & DSS]**\n\n"
             "Tóm tắt hiện trạng nguồn nhân lực:\n"
             "• 👥 **Tổng nhân sự:** 50+ nhân viên đang hoạt động.\n"
             "• 🤖 **AI Random Forest:** 3 nhân sự cảnh báo đỏ về nguy cơ rời bỏ.\n"
@@ -684,29 +789,109 @@ def chat_assistant_endpoint(req: ChatAssistantRequest):
             "reply": reply,
             "modelType": "OVERVIEW",
             "modelName": "Multi-Model AI Executive Suite",
-            "suggestions": ["🎯 Chi tiết nguy cơ nghỉ việc", "🚩 Xem cờ đỏ bất thường", "🎓 Gợi ý khóa đào tạo"]
+            "suggestions": ["Ai có nguy cơ nghỉ việc cao nhất?", "Xem cờ đỏ bất thường", "Gợi ý khóa học cho nhân viên"],
         }
-    else:
+    elif is_nine_box:
+        if req.is_executive:
+            reply = (
+                "⭐ **Phân bổ nhân tài theo Ma trận 9-Box toàn công ty:**\n\n"
+                "• 🌟 **Ngôi Sao Nòng Cốt (Stars - 12%):** 6 nhân sự xuất sắc toàn diện.\n"
+                "• 🚀 **Tiềm Năng Phát Triển (High Potentials - 30%):** 15 nhân sự có tiềm năng bứt phá.\n"
+                "• 💼 **Lực Lượng Nòng Cốt (Core Players - 44%):** 22 nhân sự hoàn thành tốt nhiệm vụ.\n"
+                "• ⚠️ **Cần Hỗ Trợ (Underperformers - 14%):** 7 nhân sự cần kèm cặp và đào tạo thêm."
+            )
+        else:
+            reply = (
+                "⭐ **Cách đạt nhóm Ngôi Sao Nòng Cốt (9-Box):**\n\n"
+                "• **Bước 1:** Duy trì điểm KPI ≥ 85 điểm (hoàn thành đúng hạn, đảm bảo chất lượng).\n"
+                "• **Bước 2:** Hoàn thành các khóa đào tạo gợi ý để nâng cao điểm năng lực ASK.\n"
+                "• **Bước 3:** Chấm công đúng giờ qua **Máy chấm công** (tỷ lệ chuyên cần > 95%)."
+            )
+        return {
+            "reply": reply,
+            "modelType": "NINE_BOX",
+            "modelName": "Ma trận 9-Box DSS",
+            "suggestions": exec_suggestions[:3] if req.is_executive else emp_suggestions,
+        }
+    elif is_kpi_guide:
         reply = (
-            "Xin chào! Tôi là **Trợ Lý Ảo AI Quản Trị Nhân Sự (HRM Intelligence Assistant)** 🤖\n\n"
-            "Tôi kết nối trực tiếp với **4 Mô Hình Trí Tuệ Nhân Tạo** và **Bộ Quy Sách DSS**:\n"
-            "• 🎯 **Model 1 (Random Forest):** Dự báo nguy cơ nghỉ việc.\n"
-            "• 🎓 **Model 2 (KNN):** Gợi ý lộ trình đào tạo cá nhân hóa.\n"
-            "• 🚩 **Model 3 (Isolation Forest):** Phát hiện thiên vị & trù dập điểm.\n"
-            "• 💬 **Model 4 (NLP):** Phân tích cảm xúc & sức khỏe tinh thần.\n\n"
-            "Bạn hãy đặt câu hỏi hoặc bấm vào một trong các gợi ý bên dưới nhé! 👇"
+            "📝 **Hướng dẫn đạt chuẩn KPI & công thức DSS:**\n\n"
+            "Công thức tổng hợp chuẩn: `S = 0.6 * KPI + 0.4 * ASK`\n"
+            "1. 🎯 **KPI hiệu suất (60%):** Mức độ hoàn thành mục tiêu, tiến độ công việc và điểm chuyên cần khóa cứng từ **Máy chấm công**.\n"
+            "2. 🧠 **Năng lực ASK (40%):** Thái độ (A), Kỹ năng (S) và Kiến thức (K) do Quản lý trực tiếp thẩm định."
         )
         return {
             "reply": reply,
+            "modelType": "KPI_GUIDE",
+            "modelName": "Tư vấn KPI & DSS",
+            "suggestions": emp_suggestions,
+        }
+    elif is_attendance:
+        reply = (
+            "⏱️ **Quy định chấm công & tính điểm chuyên cần:**\n\n"
+            "• **Ca sáng:** Check-in trước `08:00` (đúng giờ). Sau `08:00` tính đi muộn.\n"
+            "• **Ca chiều:** Check-out sau `17:30`.\n"
+            "• **Điểm chuyên cần:** Khởi tạo `5.0 / 5.0` — đi muộn trừ `0.2đ/lần`, nghỉ không phép trừ `1.0đ/ngày`.\n"
+            "• Dữ liệu từ **Máy chấm công** đồng bộ tự động vào hồ sơ KPI và khóa cứng chống chỉnh sửa thủ công."
+        )
+        return {
+            "reply": reply,
+            "modelType": "ATTENDANCE_GUIDE",
+            "modelName": "Quy định chấm công",
+            "suggestions": emp_suggestions,
+        }
+    elif is_thanks:
+        return {
+            "reply": "Không có gì! Rất vui được hỗ trợ bạn. Nếu cần tra cứu thêm về nhân sự, KPI, đào tạo hoặc chấm công, hãy nhắn cho tôi nhé.",
+            "modelType": "SMALLTALK",
+            "modelName": "Trợ lý AI HRM",
+            "suggestions": exec_suggestions[:3] if req.is_executive else emp_suggestions[:3],
+        }
+    elif is_goodbye:
+        return {
+            "reply": "Tạm biệt bạn! Chúc bạn một ngày làm việc hiệu quả. Hẹn gặp lại khi bạn cần tra cứu thông tin HRM KPI DSS.",
+            "modelType": "SMALLTALK",
+            "modelName": "Trợ lý AI HRM",
+            "suggestions": [],
+        }
+    elif is_greeting:
+        topics = (
+            "• 🎯 **Dự báo nghỉ việc** (Random Forest)\n"
+            "• 🎓 **Gợi ý đào tạo** (KNN)\n"
+            "• 🚩 **Kiểm tra thiên vị điểm** (Isolation Forest)\n"
+            "• 💬 **Cảm xúc & sức khỏe tinh thần** (NLP)\n"
+            "• 📊 **Báo cáo tổng quan & 9-Box**\n"
+            "• ⏱️ **Quy định chấm công & KPI**"
+            if req.is_executive
+            else "• 🎓 **Gợi ý khóa đào tạo** (KNN)\n"
+                 "• 📝 **Hướng dẫn đạt chuẩn KPI & ASK**\n"
+                 "• ⏱️ **Quy định chấm công & chuyên cần**\n"
+                 "• ⭐ **Lộ trình đạt nhóm Ngôi Sao 9-Box**"
+        )
+        return {
+            "reply": f"Xin chào! Tôi là **Trợ lý AI HRM KPI DSS**.\n\nTôi có thể hỗ trợ bạn các chủ đề sau:\n{topics}\n\nHãy đặt câu hỏi hoặc chọn gợi ý bên dưới nhé.",
             "modelType": "GENERAL",
-            "modelName": "HRM AI Agent",
-            "suggestions": [
-                "🎯 Ai có nguy cơ nghỉ việc cao nhất?",
-                "🎓 Gợi ý khóa học cho nhân viên",
-                "🚩 Kiểm tra thiên vị / trù dập điểm",
-                "💬 Đánh giá cảm xúc & sức khỏe tinh thần",
-                "📊 Tóm tắt tình hình công ty hôm nay"
-            ]
+            "modelName": "Trợ lý AI HRM",
+            "suggestions": exec_suggestions if req.is_executive else emp_suggestions,
+        }
+    else:
+        short_q = (raw_query[:60] + "...") if len(raw_query) > 60 else raw_query
+        short_q = short_q.replace("**", "").replace("`", "")
+        topic_line = (
+            "Tôi chỉ hỗ trợ các chủ đề: **dự báo nghỉ việc, gợi ý đào tạo, kiểm tra thiên vị, cảm xúc nhân sự, Ma trận 9-Box, KPI/DSS, máy chấm công** và **tổng quan công ty**."
+            if req.is_executive
+            else "Tôi chỉ hỗ trợ các chủ đề: **gợi ý đào tạo, hướng dẫn KPI/ASK, quy định máy chấm công** và **lộ trình 9-Box**."
+        )
+        reply = (
+            f'Xin lỗi, tôi chưa nhận biết hoặc không thể trả lời câu hỏi **"{short_q}"**.\n\n'
+            "Nội dung này nằm ngoài phạm vi dữ liệu hiện có của hệ thống **HRM KPI DSS**.\n\n"
+            f"{topic_line}"
+        )
+        return {
+            "reply": reply,
+            "modelType": "UNKNOWN",
+            "modelName": "Ngoài phạm vi hỗ trợ",
+            "suggestions": exec_suggestions if req.is_executive else emp_suggestions,
         }
 
 # ==============================================================================
@@ -728,4 +913,9 @@ def root_info():
 
 if __name__ == '__main__':
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "main:app",
+        host=os.getenv("HRM_AI_HOST", "127.0.0.1"),
+        port=int(os.getenv("HRM_AI_PORT", "8000")),
+        reload=True,
+    )

@@ -1,17 +1,32 @@
 package com.hrm.kpi_dss.service;
 
+import com.hrm.kpi_dss.entity.ChiTietDanhGia;
 import com.hrm.kpi_dss.entity.DuBaoNghiViecAi;
+import com.hrm.kpi_dss.entity.KhungNangLuc;
 import com.hrm.kpi_dss.entity.NhanVien;
+import com.hrm.kpi_dss.entity.PhieuDanhGia;
+import com.hrm.kpi_dss.entity.PhongBan;
+import com.hrm.kpi_dss.repository.ChiTietDanhGiaRepository;
 import com.hrm.kpi_dss.repository.DuBaoNghiViecAiRepository;
+import com.hrm.kpi_dss.repository.KhungNangLucRepository;
 import com.hrm.kpi_dss.repository.NhanVienRepository;
+import com.hrm.kpi_dss.repository.PhieuDanhGiaRepository;
+import com.hrm.kpi_dss.repository.PhongBanRepository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -23,16 +38,65 @@ public class AiService {
 
     private final DuBaoNghiViecAiRepository duBaoRepository;
     private final NhanVienRepository nhanVienRepository;
+    private final PhieuDanhGiaRepository phieuDanhGiaRepository;
+    private final ChiTietDanhGiaRepository chiTietDanhGiaRepository;
+    private final KhungNangLucRepository khungNangLucRepository;
+    private final PhongBanRepository phongBanRepository;
     private final HttpClient httpClient;
+    private final RestClient aiRestClient;
+    private final String aiPredictUrl;
+    private final String aiInternalKey;
 
-    private static final String AI_SERVICE_URL = "http://localhost:8000/predict";
+    private static final String DEFAULT_AI_BASE_URL = "http://127.0.0.1:8000";
+    private static final String DEFAULT_AI_INTERNAL_KEY = "HRM_AI_INTERNAL_SECRET_2026";
+    public static final String INTERNAL_KEY_HEADER = "X-Internal-Service-Key";
 
     public AiService(DuBaoNghiViecAiRepository duBaoRepository,
-                     NhanVienRepository nhanVienRepository) {
+                     NhanVienRepository nhanVienRepository,
+                     PhieuDanhGiaRepository phieuDanhGiaRepository,
+                     ChiTietDanhGiaRepository chiTietDanhGiaRepository,
+                     KhungNangLucRepository khungNangLucRepository,
+                     PhongBanRepository phongBanRepository) {
+        this(duBaoRepository, nhanVienRepository, phieuDanhGiaRepository,
+                chiTietDanhGiaRepository, khungNangLucRepository, phongBanRepository,
+                DEFAULT_AI_BASE_URL, DEFAULT_AI_INTERNAL_KEY);
+    }
+
+    @Autowired
+    public AiService(DuBaoNghiViecAiRepository duBaoRepository,
+                     NhanVienRepository nhanVienRepository,
+                     PhieuDanhGiaRepository phieuDanhGiaRepository,
+                     ChiTietDanhGiaRepository chiTietDanhGiaRepository,
+                     KhungNangLucRepository khungNangLucRepository,
+                     PhongBanRepository phongBanRepository,
+                     @Value("${app.ai.base-url:" + DEFAULT_AI_BASE_URL + "}") String aiBaseUrl,
+                     @Value("${app.ai.internal-key:" + DEFAULT_AI_INTERNAL_KEY + "}") String aiInternalKey) {
         this.duBaoRepository = duBaoRepository;
         this.nhanVienRepository = nhanVienRepository;
+        this.phieuDanhGiaRepository = phieuDanhGiaRepository;
+        this.chiTietDanhGiaRepository = chiTietDanhGiaRepository;
+        this.khungNangLucRepository = khungNangLucRepository;
+        this.phongBanRepository = phongBanRepository;
+
+        String normalizedBase = (aiBaseUrl != null && !aiBaseUrl.isBlank())
+                ? aiBaseUrl.trim().replaceAll("/+$", "")
+                : DEFAULT_AI_BASE_URL;
+        this.aiPredictUrl = normalizedBase + "/predict";
+        this.aiInternalKey = (aiInternalKey != null && !aiInternalKey.isBlank())
+                ? aiInternalKey.trim()
+                : DEFAULT_AI_INTERNAL_KEY;
+
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(3))
+                .build();
+
+        SimpleClientHttpRequestFactory reqFactory = new SimpleClientHttpRequestFactory();
+        reqFactory.setConnectTimeout(3000);
+        reqFactory.setReadTimeout(4500);
+        this.aiRestClient = RestClient.builder()
+                .baseUrl(normalizedBase)
+                .defaultHeader(INTERNAL_KEY_HEADER, this.aiInternalKey)
+                .requestFactory(reqFactory)
                 .build();
     }
 
@@ -94,8 +158,9 @@ public class AiService {
             );
 
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(AI_SERVICE_URL))
+                    .uri(URI.create(aiPredictUrl))
                     .header("Content-Type", "application/json")
+                    .header(INTERNAL_KEY_HEADER, aiInternalKey)
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                     .timeout(Duration.ofSeconds(4))
                     .build();
@@ -129,18 +194,145 @@ public class AiService {
     }
 
     /**
-     * MÔ HÌNH 2: GỢI Ý ĐÀO TẠO CÁ NHÂN HÓA (KNN)
+     * MÔ HÌNH 2: GỢI Ý ĐÀO TẠO CÁ NHÂN HÓA (KNN) - Gọi FastAPI :8000/recommend-training kèm Fallback an toàn
      */
+    @SuppressWarnings("unchecked")
     public Map<String, Object> layGoiYDaoTaoKnn(Integer idNhanVien) {
         Optional<NhanVien> nvOpt = nhanVienRepository.findById(idNhanVien);
         String name = nvOpt.map(NhanVien::getHoTen).orElse("Nhân viên #" + idNhanVien);
 
-        // Chuẩn bị dữ liệu đề xuất chuẩn KNN
-        Map<String, Object> res = new HashMap<>();
+        try {
+            double diemKpi = 75.0;
+            double diemK = 3.5;
+            double diemS = 3.2;
+            double diemA = 4.0;
+            double chuanK = 4.5;
+            double chuanS = 4.5;
+            double chuanA = 4.5;
+
+            if (nvOpt.isPresent()) {
+                NhanVien nv = nvOpt.get();
+                List<KhungNangLuc> khungList = nv.getIdChucVu() != null
+                        ? khungNangLucRepository.findByIdChucVu(nv.getIdChucVu())
+                        : Collections.emptyList();
+                Map<Integer, KhungNangLuc> khungById = new HashMap<>();
+                for (KhungNangLuc k : khungList) {
+                    khungById.put(k.getIdNangLuc(), k);
+                    String loai = k.getLoaiNangLuc() != null ? k.getLoaiNangLuc().toLowerCase() : "";
+                    double ch = k.getDiemChuan() != null ? k.getDiemChuan().doubleValue() : 4.5;
+                    if (loai.contains("know") || loai.contains("kiến")) chuanK = ch;
+                    else if (loai.contains("skill") || loai.contains("kỹ")) chuanS = ch;
+                    else if (loai.contains("att") || loai.contains("thái")) chuanA = ch;
+                }
+
+                List<PhieuDanhGia> phieus = phieuDanhGiaRepository.findByIdNhanVien(idNhanVien);
+                if (!phieus.isEmpty()) {
+                    PhieuDanhGia latest = phieus.get(phieus.size() - 1);
+                    List<ChiTietDanhGia> details = chiTietDanhGiaRepository.findByIdPhieuDanhGia(latest.getIdPhieuDanhGia());
+                    List<Double> kpiVals = new ArrayList<>();
+                    List<Double> kVals = new ArrayList<>();
+                    List<Double> sVals = new ArrayList<>();
+                    List<Double> aVals = new ArrayList<>();
+                    for (ChiTietDanhGia ct : details) {
+                        BigDecimal raw = ct.getDiemTongKet() != null ? ct.getDiemTongKet()
+                                : (ct.getDiemQuanLyCham() != null ? ct.getDiemQuanLyCham() : ct.getDiemTuCham());
+                        if (raw == null) continue;
+                        double v = raw.doubleValue();
+                        if (ct.getIdTieuChi() != null) {
+                            kpiVals.add(v <= 5.0 ? v * 20.0 : v);
+                        } else if (ct.getIdNangLuc() != null) {
+                            KhungNangLuc kn = khungById.get(ct.getIdNangLuc());
+                            String loai = kn != null && kn.getLoaiNangLuc() != null ? kn.getLoaiNangLuc().toLowerCase() : "";
+                            if (loai.contains("know") || loai.contains("kiến")) kVals.add(v);
+                            else if (loai.contains("att") || loai.contains("thái")) aVals.add(v);
+                            else sVals.add(v);
+                        }
+                    }
+                    if (!kpiVals.isEmpty()) diemKpi = kpiVals.stream().mapToDouble(Double::doubleValue).average().orElse(75.0);
+                    if (!kVals.isEmpty()) diemK = kVals.stream().mapToDouble(Double::doubleValue).average().orElse(3.5);
+                    if (!sVals.isEmpty()) diemS = sVals.stream().mapToDouble(Double::doubleValue).average().orElse(3.2);
+                    if (!aVals.isEmpty()) diemA = aVals.stream().mapToDouble(Double::doubleValue).average().orElse(4.0);
+                }
+            }
+
+            Map<String, Object> reqPayload = new LinkedHashMap<>();
+            reqPayload.put("id_nhan_vien", idNhanVien);
+            reqPayload.put("ho_ten", name);
+            reqPayload.put("chuc_vu", "Chuyên viên");
+            reqPayload.put("diem_kpi", diemKpi);
+            reqPayload.put("diem_knowledge", diemK);
+            reqPayload.put("diem_skill", diemS);
+            reqPayload.put("diem_attitude", diemA);
+            reqPayload.put("chuan_knowledge", chuanK);
+            reqPayload.put("chuan_skill", chuanS);
+            reqPayload.put("chuan_attitude", chuanA);
+
+            Map<String, Object> pyRes = aiRestClient.post()
+                    .uri("/recommend-training")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(reqPayload)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<Map<String, Object>>() {});
+
+            if (pyRes != null && pyRes.get("danh_sach_khoa_hoc") instanceof List<?> rawCourses) {
+                List<Map<String, Object>> webCourses = new ArrayList<>();
+                List<Map<String, Object>> flutterRecs = new ArrayList<>();
+
+                for (Object obj : rawCourses) {
+                    if (!(obj instanceof Map<?, ?> m)) continue;
+                    String tenKhoaHoc = String.valueOf(m.get("ten_khoa_hoc") != null ? m.get("ten_khoa_hoc") : "Khóa học nâng cao");
+                    String linhVuc = String.valueOf(m.get("linh_vuc") != null ? m.get("linh_vuc") : "Chuyên môn");
+                    String thoiLuong = String.valueOf(m.get("thoi_luong") != null ? m.get("thoi_luong") : "24 giờ");
+                    Object tiLe = m.get("ti_le_phu_hop") != null ? m.get("ti_le_phu_hop") : 90.0;
+                    String lyDo = String.valueOf(m.get("ly_do_de_xuat") != null ? m.get("ly_do_de_xuat") : "");
+
+                    Map<String, Object> wc = new LinkedHashMap<>();
+                    wc.put("idKhoaHoc", m.get("id_khoa_hoc") != null ? m.get("id_khoa_hoc") : "COURSE-AI");
+                    wc.put("tenKhoaHoc", tenKhoaHoc);
+                    wc.put("linhVuc", linhVuc);
+                    wc.put("thoiLuong", thoiLuong);
+                    wc.put("tiLePhuHop", tiLe);
+                    wc.put("lyDoDeXuat", lyDo);
+                    webCourses.add(wc);
+
+                    Map<String, Object> fr = new LinkedHashMap<>();
+                    fr.put("khoaHoc", tenKhoaHoc);
+                    fr.put("tiLePhuHop", tiLe);
+                    fr.put("thoiLuong", thoiLuong);
+                    fr.put("hinhThuc", linhVuc);
+                    flutterRecs.add(fr);
+                }
+
+                String mainAdvice = String.valueOf(pyRes.get("khuyen_nghi_chinh") != null
+                        ? pyRes.get("khuyen_nghi_chinh")
+                        : "Ưu tiên hoàn thiện nhóm Kỹ năng & Chuyên môn.");
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("idNhanVien", idNhanVien);
+                res.put("hoTen", pyRes.get("ho_ten") != null ? pyRes.get("ho_ten") : name);
+                res.put("tongKhoangTrongNangLuc", pyRes.get("tong_khoang_trong_nang_luc") != null ? pyRes.get("tong_khoang_trong_nang_luc") : 1.8);
+                res.put("khuyenNghiChinh", mainAdvice);
+                res.put("danhSachKhoaHoc", webCourses);
+                // Bổ sung trường tương thích Mobile Flutter
+                res.put("competencyGap", mainAdvice);
+                res.put("algorithm", "K-Nearest Neighbors (KNN)");
+                res.put("recommendations", flutterRecs);
+                res.put("source", "FASTAPI_KNN");
+                return res;
+            }
+        } catch (Exception e) {
+            System.err.println("[WARN] Fallback Java KNN (/recommend-training): " + e.getMessage());
+        }
+
+        return fallbackGoiYDaoTaoKnn(idNhanVien, name);
+    }
+
+    private Map<String, Object> fallbackGoiYDaoTaoKnn(Integer idNhanVien, String name) {
+        Map<String, Object> res = new LinkedHashMap<>();
+        String advice = "Cần tập trung củng cố Kỹ năng Chuyên môn và Năng lực Đàm phán để chuẩn bị thăng tiến.";
         res.put("idNhanVien", idNhanVien);
         res.put("hoTen", name);
         res.put("tongKhoangTrongNangLuc", 1.8);
-        res.put("khuyenNghiChinh", "Cần tập trung củng cố Kỹ năng Chuyên môn và Năng lực Đàm phán để chuẩn bị thăng tiến.");
+        res.put("khuyenNghiChinh", advice);
 
         List<Map<String, Object>> courses = new ArrayList<>();
         courses.add(Map.of(
@@ -168,41 +360,167 @@ public class AiService {
             "lyDoDeXuat", "Bồi dưỡng tinh thần chủ động giải quyết vấn đề và gắn kết tổ chức."
         ));
 
+        List<Map<String, Object>> flutterRecs = new ArrayList<>();
+        for (Map<String, Object> c : courses) {
+            flutterRecs.add(Map.of(
+                "khoaHoc", c.get("tenKhoaHoc"),
+                "tiLePhuHop", c.get("tiLePhuHop"),
+                "thoiLuong", c.get("thoiLuong"),
+                "hinhThuc", "Online / Coaching"
+            ));
+        }
         res.put("danhSachKhoaHoc", courses);
+        res.put("competencyGap", advice);
+        res.put("algorithm", "K-Nearest Neighbors (KNN)");
+        res.put("recommendations", flutterRecs);
+        res.put("source", "FALLBACK_JAVA");
         return res;
     }
 
     /**
      * MÔ HÌNH 3: PHÁT HIỆN BẤT THƯỜNG & THIÊN VỊ TRONG CHẤM ĐIỂM (ISOLATION FOREST)
+     * Gọi FastAPI :8000/detect-anomalies kèm Fallback an toàn
      */
     public List<Map<String, Object>> layDanhSachBatThuongIsolationForest() {
+        try {
+            List<Map<String, Object>> evalPayload = new ArrayList<>();
+            Map<Integer, NhanVien> nvMap = new HashMap<>();
+            for (NhanVien nv : nhanVienRepository.findAll()) {
+                nvMap.put(nv.getIdNhanVien(), nv);
+            }
+            Map<Integer, String> deptMap = new HashMap<>();
+            for (PhongBan pb : phongBanRepository.findAll()) {
+                deptMap.put(pb.getIdPhongBan(), pb.getTenPhongBan());
+            }
+
+            // Đưa dữ liệu đánh giá thực tế trong SQL (nếu có cả điểm KPI & ASK) vào Isolation Forest
+            for (PhieuDanhGia phieu : phieuDanhGiaRepository.findAll()) {
+                List<ChiTietDanhGia> details = chiTietDanhGiaRepository.findByIdPhieuDanhGia(phieu.getIdPhieuDanhGia());
+                List<Double> kpis = new ArrayList<>();
+                List<Double> asks = new ArrayList<>();
+                for (ChiTietDanhGia ct : details) {
+                    BigDecimal raw = ct.getDiemTongKet() != null ? ct.getDiemTongKet() : ct.getDiemQuanLyCham();
+                    if (raw == null) continue;
+                    double v = raw.doubleValue();
+                    if (ct.getIdTieuChi() != null) kpis.add(v <= 5.0 ? v * 20.0 : v);
+                    else if (ct.getIdNangLuc() != null) asks.add(v);
+                }
+                if (!kpis.isEmpty() && !asks.isEmpty()) {
+                    NhanVien nv = nvMap.get(phieu.getIdNhanVien());
+                    NhanVien mgr = nvMap.get(phieu.getIdNguoiDanhGia());
+                    double kpiAvg = kpis.stream().mapToDouble(Double::doubleValue).average().orElse(80.0);
+                    double askAvg = asks.stream().mapToDouble(Double::doubleValue).average().orElse(4.0);
+                    Map<String, Object> rec = new LinkedHashMap<>();
+                    rec.put("id_danh_gia", phieu.getIdPhieuDanhGia());
+                    rec.put("id_nhan_vien", phieu.getIdNhanVien());
+                    rec.put("ho_ten", nv != null ? nv.getHoTen() : ("Nhân viên #" + phieu.getIdNhanVien()));
+                    rec.put("phong_ban", (nv != null && nv.getIdPhongBan() != null)
+                            ? deptMap.getOrDefault(nv.getIdPhongBan(), "Nội bộ") : "Nội bộ");
+                    rec.put("nguoi_danh_gia", mgr != null ? mgr.getHoTen() : "Quản lý trực tiếp");
+                    rec.put("diem_kpi_thuc_te", Math.round(kpiAvg * 10.0) / 10.0);
+                    rec.put("diem_ask_quan_ly", Math.round(askAvg * 10.0) / 10.0);
+                    evalPayload.add(rec);
+                }
+            }
+
+            // Đảm bảo tối thiểu >= 5 mẫu chuẩn để Isolation Forest (contamination=0.2) phát hiện dị biệt ổn định
+            List<Map<String, Object>> baseline = List.of(
+                    createPyEvalRec(101, 48, "Lê Minh Chiến", "Phòng Công Nghệ Thông Tin", "Trần Quốc Toản (Trưởng phòng)", 52.0, 4.8),
+                    createPyEvalRec(102, 7, "Lương Hoàng Phúc", "Phòng Công Nghệ Thông Tin", "Trần Quốc Toản (Trưởng phòng)", 92.5, 2.2),
+                    createPyEvalRec(103, 21, "Lê Minh Khôi", "Phòng Kinh Doanh & Marketing", "Bùi Quang Huy (Trưởng phòng)", 65.0, 4.5),
+                    createPyEvalRec(104, 1, "Hoàng Văn Thắng", "Phòng Công Nghệ Thông Tin", "Trần Quốc Toản (Trưởng phòng)", 94.0, 4.6),
+                    createPyEvalRec(105, 3, "Đỗ Thu Hà", "Phòng Công Nghệ Thông Tin", "Trần Quốc Toản (Trưởng phòng)", 86.0, 4.3)
+            );
+            evalPayload.addAll(baseline);
+
+            Map<Integer, Map<String, Object>> inputById = new HashMap<>();
+            for (Map<String, Object> item : evalPayload) {
+                inputById.put(((Number) item.get("id_danh_gia")).intValue(), item);
+            }
+
+            List<Map<String, Object>> pyList = aiRestClient.post()
+                    .uri("/detect-anomalies")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(evalPayload)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<List<Map<String, Object>>>() {});
+
+            if (pyList != null && !pyList.isEmpty()) {
+                List<Map<String, Object>> mapped = new ArrayList<>();
+                for (Map<String, Object> py : pyList) {
+                    int idDg = ((Number) py.get("id_danh_gia")).intValue();
+                    Map<String, Object> src = inputById.getOrDefault(idDg, Collections.emptyMap());
+                    double kpiThucTe = src.get("diem_kpi_thuc_te") != null ? ((Number) src.get("diem_kpi_thuc_te")).doubleValue() : 80.0;
+                    double askQuanLy = src.get("diem_ask_quan_ly") != null ? ((Number) src.get("diem_ask_quan_ly")).doubleValue() : 4.0;
+                    String dept = String.valueOf(src.getOrDefault("phong_ban", "Phòng Công Nghệ Thông Tin"));
+                    String explanation = String.valueOf(py.getOrDefault("giai_thich_chi_tiet", ""));
+
+                    Map<String, Object> item = createAnomalyItem(
+                            idDg,
+                            ((Number) py.get("id_nhan_vien")).intValue(),
+                            String.valueOf(py.get("ho_ten")),
+                            dept,
+                            String.valueOf(py.get("nguoi_danh_gia")),
+                            kpiThucTe,
+                            askQuanLy,
+                            String.valueOf(py.get("muc_do_canh_bao")),
+                            String.valueOf(py.get("loai_bat_thuong")),
+                            ((Number) py.get("diem_lech")).doubleValue(),
+                            explanation
+                    );
+                    item.put("source", "FASTAPI_ISOLATION_FOREST");
+                    mapped.add(item);
+                }
+                return mapped;
+            }
+        } catch (Exception e) {
+            System.err.println("[WARN] Fallback Java Isolation Forest (/detect-anomalies): " + e.getMessage());
+        }
+
+        return fallbackBatThuongIsolationForest();
+    }
+
+    private Map<String, Object> createPyEvalRec(int idDanhGia, int idNhanVien, String hoTen, String phongBan,
+                                                String nguoiDanhGia, double diemKpi, double diemAsk) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id_danh_gia", idDanhGia);
+        m.put("id_nhan_vien", idNhanVien);
+        m.put("ho_ten", hoTen);
+        m.put("phong_ban", phongBan);
+        m.put("nguoi_danh_gia", nguoiDanhGia);
+        m.put("diem_kpi_thuc_te", diemKpi);
+        m.put("diem_ask_quan_ly", diemAsk);
+        return m;
+    }
+
+    private List<Map<String, Object>> fallbackBatThuongIsolationForest() {
         List<Map<String, Object>> list = new ArrayList<>();
 
         list.add(createAnomalyItem(
             101, 48, "Lê Minh Chiến", "Phòng Công Nghệ Thông Tin",
             "Trần Quốc Toản (Trưởng phòng)", 52.0, 4.8,
-            "RED_FLAG", "OVER_RATED (Thiên vị/Ưu ái)", 44.0,
+            "RED_FLAG", "OVER_RATED", 44.0,
             "CỜ ĐỎ THIÊN VỊ: Doanh số và task hoàn thành chỉ đạt 52 điểm nhưng quản lý chấm 4.8/5.0 sao. Có dấu hiệu ưu ái bất thường."
         ));
 
         list.add(createAnomalyItem(
             102, 7, "Lương Hoàng Phúc", "Phòng Công Nghệ Thông Tin",
             "Trần Quốc Toản (Trưởng phòng)", 92.5, 2.2,
-            "RED_FLAG", "UNDER_RATED (Trù dập/Hạ điểm)", -48.5,
+            "RED_FLAG", "UNDER_RATED", -48.5,
             "CỜ ĐỎ BẤT CÔNG: Kết quả định lượng vượt chỉ tiêu xuất sắc (92.5đ) nhưng bị dìm điểm năng lực (2.2 sao). Đề xuất phúc thẩm độc lập."
         ));
 
         list.add(createAnomalyItem(
             103, 21, "Lê Minh Khôi", "Phòng Kinh Doanh & Marketing",
             "Bùi Quang Huy (Trưởng phòng)", 65.0, 4.5,
-            "YELLOW_FLAG", "OVER_RATED (Chênh lệch cao)", 25.0,
+            "YELLOW_FLAG", "OVER_RATED", 25.0,
             "CẢNH BÁO VÀNG: Chênh lệch 25 điểm giữa KPI định lượng và nhận xét cảm tính. Cần quản lý giải trình lý do chấm điểm."
         ));
 
         list.add(createAnomalyItem(
             104, 1, "Hoàng Văn Thắng", "Phòng Công Nghệ Thông Tin",
             "Trần Quốc Toản (Trưởng phòng)", 94.0, 4.6,
-            "NORMAL", "KHÔNG", -2.0,
+            "NORMAL", "KHONG", -2.0,
             "Đánh giá chuẩn xác, tương thích cao giữa KPI định lượng và phẩm chất thực tế."
         ));
 
@@ -224,38 +542,169 @@ public class AiService {
         item.put("loaiBatThuong", loai);
         item.put("diemLech", diemLech);
         item.put("giaiThich", giaiThich);
+        // Trường tương thích Mobile Flutter (ai_hub_screen.dart)
+        item.put("diemQuanLy", diemAsk);
+        item.put("hieuSuatThucTe", Math.round((diemKpi / 20.0) * 10.0) / 10.0);
+        item.put("canhBao", giaiThich);
         return item;
     }
 
     /**
-     * MÔ HÌNH 4: PHÂN TÍCH CẢM XÚC PHẢN HỒI 360 ĐỘ (NLP)
+     * MÔ HÌNH 4: PHÂN TÍCH CẢM XÚC PHẢN HỒI 360 ĐỘ (NLP) - Gọi FastAPI :8000 kèm Fallback an toàn
      */
+    @SuppressWarnings("unchecked")
     public Map<String, Object> layBaoCaoSucKhoeTinhThan() {
+        try {
+            List<Map<String, Object>> feedbacks = new ArrayList<>();
+            Map<Integer, NhanVien> nvMap = new HashMap<>();
+            for (NhanVien nv : nhanVienRepository.findAll()) {
+                nvMap.put(nv.getIdNhanVien(), nv);
+            }
+
+            int seqId = 1;
+            Map<Integer, String> deptBySeq = new HashMap<>();
+            for (PhieuDanhGia p : phieuDanhGiaRepository.findAll()) {
+                List<ChiTietDanhGia> details = chiTietDanhGiaRepository.findByIdPhieuDanhGia(p.getIdPhieuDanhGia());
+                for (ChiTietDanhGia ct : details) {
+                    if (ct.getNhanXetTuCham() != null && ct.getNhanXetTuCham().trim().length() > 8) {
+                        NhanVien nv = nvMap.get(p.getIdNhanVien());
+                        String deptLabel = mapDepartmentLabel(nv != null ? nv.getIdPhongBan() : null);
+                        String anonLabel = String.format("Ẩn danh #%02d", seqId);
+                        deptBySeq.put(seqId, deptLabel);
+                        feedbacks.add(Map.of(
+                                "id_phan_hoi", seqId++,
+                                "id_nhan_vien", 0,
+                                "ho_ten", anonLabel,
+                                "phong_ban", deptLabel,
+                                "noi_dung", ct.getNhanXetTuCham().trim()
+                        ));
+                        break;
+                    }
+                }
+                if (feedbacks.size() >= 10) break;
+            }
+
+            if (feedbacks.isEmpty()) {
+                deptBySeq.put(1, "Khối CNTT");
+                deptBySeq.put(2, "Khối CNTT");
+                deptBySeq.put(3, "Khối CNTT");
+                deptBySeq.put(4, "Khối CNTT");
+                feedbacks.add(Map.of("id_phan_hoi", 1, "id_nhan_vien", 0, "ho_ten", "Ẩn danh #01", "phong_ban", "Khối CNTT",
+                        "noi_dung", "Môi trường công nghệ rất chuyên nghiệp, các đồng nghiệp luôn hỗ trợ và nhiệt tình chia sẻ kiến thức."));
+                feedbacks.add(Map.of("id_phan_hoi", 2, "id_nhan_vien", 0, "ho_ten", "Ẩn danh #02", "phong_ban", "Khối CNTT",
+                        "noi_dung", "Dự án gần đây tiến độ hơi gấp dẫn đến áp lực và làm thêm giờ liên tục, mệt mỏi và quá tải."));
+                feedbacks.add(Map.of("id_phan_hoi", 3, "id_nhan_vien", 0, "ho_ten", "Ẩn danh #03", "phong_ban", "Khối CNTT",
+                        "noi_dung", "Quy trình kiểm thử đã đi vào nền nếp, đề xuất công ty cấp thêm công cụ kiểm thử."));
+                feedbacks.add(Map.of("id_phan_hoi", 4, "id_nhan_vien", 0, "ho_ten", "Ẩn danh #04", "phong_ban", "Khối CNTT",
+                        "noi_dung", "Quản lý công bằng và lắng nghe tốt, tôi hài lòng với cơ hội phát triển hiện tại."));
+            }
+
+            Map<String, Object> pyRes = aiRestClient.post()
+                    .uri("/batch-sentiment-report")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(feedbacks)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<Map<String, Object>>() {});
+
+            if (pyRes != null && pyRes.get("chi_tiet_phan_hoi") instanceof List<?> rawList) {
+                List<Map<String, Object>> details = new ArrayList<>();
+                int burnoutCount = 0;
+                int idx = 1;
+                for (Object obj : rawList) {
+                    if (!(obj instanceof Map<?, ?> m)) continue;
+                    String sacThai = String.valueOf(m.get("sac_thai") != null ? m.get("sac_thai") : "NEUTRAL");
+                    if ("NEGATIVE".equals(sacThai)) burnoutCount++;
+                    String dept = (m.get("phong_ban") != null && !String.valueOf(m.get("phong_ban")).isBlank())
+                            ? String.valueOf(m.get("phong_ban"))
+                            : deptBySeq.getOrDefault(idx, "Nội bộ");
+                    String anonCode = String.format("Ẩn danh #%02d", idx);
+                    // Ẩn danh hóa hoàn toàn khảo sát 360° ngay từ API Backend (không trả tên thật nhân viên)
+                    Map<String, Object> d = new LinkedHashMap<>();
+                    d.put("maAnDanh", anonCode);
+                    d.put("phongBan", dept);
+                    d.put("anDanh", true);
+                    d.put("hoTen", anonCode + " • " + dept);
+                    d.put("noiDung", m.get("noi_dung"));
+                    d.put("sacThai", sacThai);
+                    d.put("diemCamXuc", m.get("diem_cam_xuc"));
+                    d.put("tuKhoa", m.get("tu_khoa_nhan_dien") != null ? m.get("tu_khoa_nhan_dien") : Collections.emptyList());
+                    details.add(d);
+                    idx++;
+                }
+
+                double morale100 = pyRes.get("chi_so_suc_khoe_tinh_than") != null
+                        ? ((Number) pyRes.get("chi_so_suc_khoe_tinh_than")).doubleValue() : 78.5;
+                double pos = pyRes.get("ty_le_tich_cuc") != null ? ((Number) pyRes.get("ty_le_tich_cuc")).doubleValue() : 68.8;
+                double neu = pyRes.get("ty_le_trung_tinh") != null ? ((Number) pyRes.get("ty_le_trung_tinh")).doubleValue() : 18.7;
+                double neg = pyRes.get("ty_le_tieu_cuc") != null ? ((Number) pyRes.get("ty_le_tieu_cuc")).doubleValue() : 12.5;
+                Object total = pyRes.get("tong_so_y_kien") != null ? pyRes.get("tong_so_y_kien") : details.size();
+
+                Map<String, Object> report = new LinkedHashMap<>();
+                report.put("tongSoYKien", total);
+                report.put("chiSoSucKhoeTinhThan", morale100);
+                report.put("tyLeTichCuc", pos);
+                report.put("tyLeTrungTinh", neu);
+                report.put("tyLeTieuCuc", neg);
+                report.put("ketLuanChung", pyRes.get("ket_luan_chung"));
+                report.put("chiTietPhanHoi", details);
+                // Bổ sung trường tương thích Mobile Flutter
+                report.put("companyMoraleScore", Math.round((morale100 / 10.0) * 10.0) / 10.0);
+                report.put("totalFeedbacks", total);
+                report.put("positiveRate", pos);
+                report.put("neutralRate", neu);
+                report.put("negativeRate", neg);
+                report.put("burnoutAlerts", burnoutCount);
+                report.put("source", "FASTAPI_NLP");
+                return report;
+            }
+        } catch (Exception e) {
+            System.err.println("[WARN] Fallback Java NLP Report (/batch-sentiment-report): " + e.getMessage());
+        }
+
+        return fallbackBaoCaoSucKhoeTinhThan();
+    }
+
+    private Map<String, Object> fallbackBaoCaoSucKhoeTinhThan() {
         Map<String, Object> report = new HashMap<>();
         report.put("tongSoYKien", 48);
-        report.put("chiSoSucKhoeTinhThan", 78.5); // Thang điểm 0 - 100
+        report.put("chiSoSucKhoeTinhThan", 78.5);
         report.put("tyLeTichCuc", 68.8);
         report.put("tyLeTrungTinh", 18.7);
         report.put("tyLeTieuCuc", 12.5);
         report.put("ketLuanChung", "Sức khỏe tinh thần và độ hài lòng nội bộ ở mức TỐT. Đa số nhân viên gắn kết cao, một số góp ý về công cụ làm việc và chế độ OT.");
+        report.put("companyMoraleScore", 7.9);
+        report.put("totalFeedbacks", 48);
+        report.put("positiveRate", 68.8);
+        report.put("neutralRate", 18.7);
+        report.put("negativeRate", 12.5);
+        report.put("burnoutAlerts", 2);
 
         List<Map<String, Object>> details = new ArrayList<>();
         details.add(Map.of(
-            "hoTen", "Hoàng Văn Thắng (Senior Dev)",
+            "maAnDanh", "Ẩn danh #01",
+            "phongBan", "Khối CNTT",
+            "anDanh", true,
+            "hoTen", "Ẩn danh #01 • Khối CNTT",
             "noiDung", "Môi trường công nghệ rất chuyên nghiệp, các đồng nghiệp luôn hỗ trợ và nhiệt tình chia sẻ kiến thức.",
             "sacThai", "POSITIVE",
             "diemCamXuc", 0.85,
             "tuKhoa", List.of("chuyên nghiệp", "hỗ trợ", "nhiệt tình")
         ));
         details.add(Map.of(
-            "hoTen", "Phạm Minh Tuấn (Junior Dev)",
+            "maAnDanh", "Ẩn danh #02",
+            "phongBan", "Khối CNTT",
+            "anDanh", true,
+            "hoTen", "Ẩn danh #02 • Khối CNTT",
             "noiDung", "Dự án gần đây tiến độ hơi gấp dẫn đến áp lực và làm thêm giờ liên tục, mong công ty cân đối lại nguồn lực.",
             "sacThai", "NEGATIVE",
             "diemCamXuc", -0.65,
             "tuKhoa", List.of("áp lực", "làm thêm giờ", "quá tải")
         ));
         details.add(Map.of(
-            "hoTen", "Đỗ Thu Hà (QA/QC)",
+            "maAnDanh", "Ẩn danh #03",
+            "phongBan", "Khối CNTT",
+            "anDanh", true,
+            "hoTen", "Ẩn danh #03 • Khối CNTT",
             "noiDung", "Quy trình kiểm thử đã đi vào nền nếp, đề xuất công ty cấp thêm bản quyền tool kiểm thử tự động.",
             "sacThai", "NEUTRAL",
             "diemCamXuc", 0.1,
@@ -263,7 +712,79 @@ public class AiService {
         ));
 
         report.put("chiTietPhanHoi", details);
+        report.put("source", "FALLBACK_JAVA");
         return report;
+    }
+
+    private static String mapDepartmentLabel(Integer idPhongBan) {
+        if (idPhongBan == null) return "Nội bộ";
+        return switch (idPhongBan) {
+            case 1 -> "Khối CNTT";
+            case 2 -> "Kinh Doanh";
+            case 3 -> "Nhân Sự";
+            case 4 -> "Kế Toán";
+            case 5 -> "Vận Hành";
+            default -> "Phòng ban #" + idPhongBan;
+        };
+    }
+
+    /**
+     * Phân tích cảm xúc đơn lẻ qua FastAPI :8000/analyze-sentiment kèm Fallback an toàn
+     */
+    public Map<String, Object> phanTichCamXucDonLe(String noiDung, String hoTen) {
+        String text = noiDung != null ? noiDung : "";
+        String name = (hoTen != null && !hoTen.isBlank()) ? hoTen : "Nhân viên";
+
+        try {
+            Map<String, Object> payload = Map.of(
+                    "ho_ten", name,
+                    "noi_dung", text
+            );
+            Map<String, Object> pyRes = aiRestClient.post()
+                    .uri("/analyze-sentiment")
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(payload)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<Map<String, Object>>() {});
+
+            if (pyRes != null && pyRes.get("sac_thai") != null) {
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("hoTen", pyRes.getOrDefault("ho_ten", name));
+                res.put("noiDung", pyRes.getOrDefault("noi_dung", text));
+                res.put("sacThai", pyRes.get("sac_thai"));
+                res.put("diemCamXuc", pyRes.get("diem_cam_xuc"));
+                res.put("tuKhoa", pyRes.getOrDefault("tu_khoa_nhan_dien", Collections.emptyList()));
+                res.put("danhGia", pyRes.getOrDefault("danh_gia_nhanh", "Đã phân tích qua mô hình NLP."));
+                res.put("source", "FASTAPI_NLP");
+                return res;
+            }
+        } catch (Exception e) {
+            System.err.println("[WARN] Fallback Java NLP Analyze (/analyze-sentiment): " + e.getMessage());
+        }
+
+        // Fallback rule an toàn nếu FastAPI :8000 không chạy
+        Map<String, Object> res = new HashMap<>();
+        res.put("hoTen", name);
+        res.put("noiDung", text);
+        String textLower = text.toLowerCase();
+        boolean hasNeg = textLower.contains("áp lực") || textLower.contains("quá tải") || textLower.contains("bất công") || textLower.contains("mệt mỏi");
+        boolean hasPos = textLower.contains("tốt") || textLower.contains("hài lòng") || textLower.contains("tuyệt vời") || textLower.contains("nhiệt tình");
+
+        if (hasNeg && !hasPos) {
+            res.put("sacThai", "NEGATIVE");
+            res.put("diemCamXuc", -0.7);
+            res.put("danhGia", "Phản hồi có dấu hiệu bức xúc hoặc áp lực công việc quá tải.");
+        } else if (hasPos && !hasNeg) {
+            res.put("sacThai", "POSITIVE");
+            res.put("diemCamXuc", 0.8);
+            res.put("danhGia", "Phản hồi tích cực, nhân viên có mức độ gắn kết tốt với tổ chức.");
+        } else {
+            res.put("sacThai", "NEUTRAL");
+            res.put("diemCamXuc", 0.0);
+            res.put("danhGia", "Ý kiến đóng góp trung tính về quy trình nghiệp vụ.");
+        }
+        res.put("source", "FALLBACK_JAVA");
+        return res;
     }
 
     /**
@@ -288,82 +809,110 @@ public class AiService {
         return xuLyChatHrmAi(query, idNhanVienContext, true);
     }
 
+    private static String normalizeVi(String text) {
+        if (text == null) return "";
+        String lower = text.trim().toLowerCase(Locale.ROOT)
+                .replace('đ', 'd');
+        String decomposed = Normalizer.normalize(lower, Normalizer.Form.NFD);
+        String stripped = decomposed.replaceAll("\\p{InCombiningDiacriticalMarks}+", "");
+        return stripped.replaceAll("\\s+", " ").trim();
+    }
+
+    private static boolean hasAnyPhrase(String norm, String... phrases) {
+        for (String p : phrases) {
+            if (norm.contains(p)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasAnyWord(String norm, String... words) {
+        if (norm.isEmpty()) return false;
+        String padded = " " + norm.replaceAll("[^a-z0-9]+", " ").trim() + " ";
+        for (String w : words) {
+            if (padded.contains(" " + w + " ")) return true;
+        }
+        return false;
+    }
+
     public Map<String, Object> xuLyChatHrmAi(String query, Integer idNhanVienContext, boolean isExecutive) {
         if (query == null) query = "";
-        String clean = query.trim().toLowerCase();
+        String norm = normalizeVi(query);
 
         Map<String, Object> res = new HashMap<>();
         List<String> suggestions = new ArrayList<>();
 
-        boolean isTurnover = clean.contains("nghỉ việc") || clean.contains("nghi viec") ||
-                clean.contains("rời bỏ") || clean.contains("roi bo") || clean.contains("nguy cơ") ||
-                clean.contains("nguy co") || clean.contains("rủi ro") || clean.contains("rui ro") ||
-                clean.contains("turnover") || clean.contains("giữ chân") || clean.contains("giu chan") ||
-                clean.contains("random forest");
+        boolean isGreeting = norm.isEmpty()
+                || hasAnyPhrase(norm,
+                        "xin chao", "chao ban", "chao ad", "chao bot", "chao ai",
+                        "ban la ai", "ban lam duoc gi", "giup toi", "ho tro gi", "co the hoi gi")
+                || hasAnyWord(norm, "chao", "hello", "hi", "hey", "alo");
 
-        boolean isTraining = clean.contains("đào tạo") || clean.contains("dao tao") ||
-                clean.contains("khóa học") || clean.contains("khoa hoc") || clean.contains("kỹ năng") ||
-                clean.contains("ky nang") || clean.contains("năng lực") || clean.contains("nang luc") ||
-                clean.contains("hổng") || clean.contains("hong") || clean.contains("knn");
+        boolean isThanks = hasAnyPhrase(norm, "cam on", "thank", "thanks")
+                || hasAnyWord(norm, "tks", "ty");
 
-        boolean isAnomaly = clean.contains("thiên vị") || clean.contains("thien vi") ||
-                clean.contains("trù dập") || clean.contains("tru dap") || clean.contains("bất thường") ||
-                clean.contains("bat thuong") || clean.contains("chênh lệch") || clean.contains("chenh lech") ||
-                clean.contains("cờ đỏ") || clean.contains("red flag") || clean.contains("isolation forest") ||
-                clean.contains("công bằng") || clean.contains("cong bang");
+        boolean isGoodbye = hasAnyPhrase(norm, "tam biet", "hen gap lai", "goodbye")
+                || hasAnyWord(norm, "bye");
 
-        boolean isSentiment = clean.contains("cảm xúc") || clean.contains("cam xuc") ||
-                clean.contains("tâm tư") || clean.contains("tam tu") || clean.contains("tinh thần") ||
-                clean.contains("tinh than") || clean.contains("hài lòng") || clean.contains("hai long") ||
-                clean.contains("áp lực") || clean.contains("ap luc") || clean.contains("quá tải") ||
-                clean.contains("qua tai") || clean.contains("bức xúc") || clean.contains("mệt mỏi") ||
-                clean.contains("nlp");
+        boolean isTurnover = hasAnyPhrase(norm,
+                "nghi viec", "thoi viec", "bo viec", "roi bo", "nguy co nghi", "nguy co roi",
+                "rui ro nghi", "rui ro nhan su", "du bao nghi", "du bao rui ro", "ty le nghi",
+                "turnover", "attrition", "giu chan", "random forest");
 
-        boolean isNineBoxCoach = clean.contains("9-box") || clean.contains("9 box") ||
-                clean.contains("ngôi sao") || clean.contains("ngoi sao") || clean.contains("star") ||
-                clean.contains("thăng tiến") || clean.contains("thang tien") || clean.contains("lộ trình") ||
-                clean.contains("lo trinh") || clean.contains("tăng lương") || clean.contains("tang luong");
+        boolean isTraining = hasAnyPhrase(norm,
+                "dao tao", "khoa hoc", "ky nang", "nang luc", "khoang trong ask",
+                "lo hong", "hoc tap", "nang cao ask", "boi duong", "knn");
 
-        boolean isKpiGuide = clean.contains("kpi") || clean.contains("đạt chuẩn") || clean.contains("dat chuan") ||
-                clean.contains("tiêu chí") || clean.contains("tieu chi") || clean.contains("tự đánh giá") ||
-                clean.contains("tu danh gia") || clean.contains("điểm số") || clean.contains("diem so") ||
-                clean.contains("cải thiện") || clean.contains("cai thien") || clean.contains("chuẩn kpi") ||
-                clean.contains("chuan kpi") || clean.contains("hướng dẫn kpi") || clean.contains("huong dan kpi");
+        boolean isAnomaly = hasAnyPhrase(norm,
+                "thien vi", "tru dap", "bat thuong", "chenh lech diem", "lech diem",
+                "co do", "red flag", "isolation forest", "isolation", "phuc tra",
+                "khong cong bang", "cong bang danh gia", "cong bang trong danh gia");
 
-        boolean isIotAttendance = clean.contains("chấm công") || clean.contains("cham cong") ||
-                clean.contains("iot") || clean.contains("chuyên cần") || clean.contains("chuyen can") ||
-                clean.contains("giờ giấc") || clean.contains("gio giac") || clean.contains("wokwi") ||
-                clean.contains("esp32") || clean.contains("đi muộn") || clean.contains("di muon") ||
-                clean.contains("kỷ luật") || clean.contains("ky luat") || clean.contains("quẹt thẻ") ||
-                clean.contains("quet the");
+        boolean isSentiment = hasAnyPhrase(norm,
+                "cam xuc", "tam tu", "tinh than", "hai long", "ap luc", "qua tai",
+                "stress", "buc xuc", "met moi", "phan hoi 360", "khao sat", "nlp");
 
-        boolean isOverview = clean.contains("tổng quan") || clean.contains("tong quan") ||
-                clean.contains("toàn công ty") || clean.contains("toan cong ty") || clean.contains("báo cáo") ||
-                clean.contains("bao cao") || clean.contains("tóm tắt") || clean.contains("tom tat") ||
-                clean.contains("hôm nay") || clean.contains("hom nay");
+        boolean isNineBoxCoach = hasAnyPhrase(norm,
+                "9-box", "9 box", "nine box", "ngoi sao", "star performer", "nhom star",
+                "nhom stars", "thang tien", "thang chuc", "lo trinh", "tang luong",
+                "bo nhiem", "nhan tai", "high potential");
+
+        boolean isKpiGuide = hasAnyPhrase(norm,
+                "kpi", "ask", "dss", "dat chuan", "tieu chi danh gia", "tu danh gia",
+                "cach tinh diem", "cong thuc danh gia", "diem tong hop", "cai thien diem",
+                "hieu suat", "xep loai", "chuan kpi", "huong dan kpi");
+
+        boolean isAttendance = hasAnyPhrase(norm,
+                "cham cong", "may cham cong", "chuyen can", "gio giac", "gio lam viec",
+                "di muon", "di tre", "check-in", "check in", "check-out", "check out",
+                "ky luat", "quet the", "nghi phep", "nghi khong phep", "iot", "wokwi", "esp32");
+
+        boolean isOverview = hasAnyPhrase(norm,
+                "tong quan", "toan cong ty", "tinh hinh cong ty", "tinh hinh nhan su",
+                "bao cao dieu hanh", "bao cao tong quan", "bao cao nhan su",
+                "tom tat dieu hanh", "tom tat tinh hinh", "quy mo nhan su",
+                "bao nhieu nhan vien", "tong so nhan vien");
 
         // =====================================================================
         // KIỂM SOÁT PHÂN QUYỀN (RBAC SECURITY ENFORCEMENT)
         // Nếu là Nhân viên thông thường (!isExecutive), CHẶN xem dữ liệu rủi ro nghỉ việc & cờ đỏ thiên vị của người khác!
-        // Lưu ý: KHÔNG chặn các câu hỏi hướng dẫn tự phát triển bản thân (KPI, IoT, 9-Box, Khóa học)
         // =====================================================================
-        if (!isExecutive && (isTurnover || isAnomaly || (isOverview && !isNineBoxCoach && !isKpiGuide && !isIotAttendance))) {
+        if (!isExecutive && (isTurnover || isAnomaly || isSentiment || (isOverview && !isNineBoxCoach && !isKpiGuide && !isAttendance))) {
             StringBuilder sb = new StringBuilder();
-            sb.append("🔒 Thông tin về **Dự báo rủi ro nghỉ việc**, **Kiểm tra thiên vị đánh giá** và **Báo cáo điều hành toàn công ty** thuộc phạm vi bảo mật của **Ban Giám Đốc (BOD) & Quản Lý Cấp Cao**.\n\n");
-            sb.append("Bạn có thể tra cứu và hỏi tôi về các nội dung cá nhân:\n");
+            sb.append("🔒 Thông tin về **Dự báo rủi ro nghỉ việc**, **Kiểm tra thiên vị đánh giá**, **Phân tích cảm xúc / tinh thần toàn công ty** và **Báo cáo điều hành toàn công ty** thuộc phạm vi bảo mật của **Ban Giám Đốc (BOD) & Quản lý cấp cao**.\n\n");
+            sb.append("Bạn có thể tra cứu các nội dung cá nhân sau:\n");
             sb.append("• 🎓 **Lộ trình đào tạo:** Khóa học phù hợp để nâng cao kỹ năng và chuẩn bị thăng tiến.\n");
-            sb.append("• 📝 **Tư vấn KPI:** Hướng dẫn tối ưu hóa hiệu suất và hoàn thành mục tiêu tháng.\n");
-            sb.append("• ⏱️ **Quy định chấm công IoT:** Giải đáp giờ giấc làm việc và cách tính điểm chuyên cần.\n");
-            sb.append("• ⭐ **Lộ trình 9-Box:** Bí quyết phấn đấu đạt nhóm Ngôi Sao Nòng Cốt để tăng lương và thăng chức.\n\n");
-            sb.append("👉 Hãy chọn một trong các gợi ý bên dưới để tra cứu nhé!");
+            sb.append("• 📝 **Tư vấn KPI:** Hướng dẫn tối ưu hiệu suất và hoàn thành mục tiêu.\n");
+            sb.append("• ⏱️ **Quy định chấm công:** Giờ giấc làm việc và cách tính điểm chuyên cần.\n");
+            sb.append("• ⭐ **Lộ trình 9-Box:** Bí quyết đạt nhóm Ngôi Sao Nòng Cốt.\n\n");
+            sb.append("👉 Hãy chọn một trong các gợi ý bên dưới để tra cứu nhé.");
 
             res.put("reply", sb.toString());
             res.put("modelType", "SECURITY_RESTRICTED");
-            res.put("modelName", "Bảo Mật Phân Quyền");
-            suggestions.add("🎓 Gợi ý khóa đào tạo cho tôi");
-            suggestions.add("📝 Hướng dẫn cách đạt chuẩn KPI");
-            suggestions.add("⏱️ Quy định chấm công IoT");
-            suggestions.add("⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box");
+            res.put("modelName", "Bảo mật phân quyền");
+            suggestions.add("Gợi ý khóa đào tạo cho tôi");
+            suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+            suggestions.add("Quy định chấm công");
+            suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
             res.put("suggestions", suggestions);
             res.put("status", "SUCCESS");
             return res;
@@ -393,10 +942,10 @@ public class AiService {
 
             res.put("reply", sb.toString());
             res.put("modelType", "TURNOVER");
-            res.put("modelName", "Dự Báo Nghỉ Việc");
-            suggestions.add("🎓 Gợi ý khóa đào tạo nâng cao kỹ năng");
-            suggestions.add("🚩 Kiểm tra xem có ai bị trù dập điểm không");
-            suggestions.add("📊 Tóm tắt tình hình toàn công ty");
+            res.put("modelName", "Dự báo nghỉ việc");
+            suggestions.add("Gợi ý khóa đào tạo nâng cao kỹ năng");
+            suggestions.add("Kiểm tra thiên vị / trù dập điểm");
+            suggestions.add("Tóm tắt tình hình toàn công ty");
         } else if (isTraining) {
             int targetId = (idNhanVienContext != null && idNhanVienContext > 0) ? idNhanVienContext : 1;
             Map<String, Object> trainData = layGoiYDaoTaoKnn(targetId);
@@ -419,10 +968,16 @@ public class AiService {
 
             res.put("reply", sb.toString());
             res.put("modelType", "TRAINING");
-            res.put("modelName", "Gợi Ý Đào Tạo");
-            suggestions.add("🎯 Ai có nguy cơ nghỉ việc cao nhất?");
-            suggestions.add("🚩 Kiểm tra thiên vị chấm điểm");
-            suggestions.add("💬 Khảo sát cảm xúc nhân sự");
+            res.put("modelName", "Gợi ý đào tạo");
+            if (isExecutive) {
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+                suggestions.add("Kiểm tra thiên vị chấm điểm");
+                suggestions.add("Đánh giá cảm xúc & sức khỏe tinh thần");
+            } else {
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
+                suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
+            }
         } else if (isAnomaly) {
             List<Map<String, Object>> anomalies = layDanhSachBatThuongIsolationForest();
             StringBuilder sb = new StringBuilder();
@@ -445,25 +1000,25 @@ public class AiService {
 
             res.put("reply", sb.toString());
             res.put("modelType", "ANOMALY");
-            res.put("modelName", "Kiểm Tra Thiên Vị");
-            suggestions.add("🎯 Xem nguy cơ nghỉ việc");
-            suggestions.add("🎓 Gợi ý khóa học cho nhân viên");
-            suggestions.add("📊 Tóm tắt điều hành BOD");
+            res.put("modelName", "Kiểm tra thiên vị");
+            suggestions.add("Xem nguy cơ nghỉ việc");
+            suggestions.add("Gợi ý khóa học cho nhân viên");
+            suggestions.add("Tóm tắt điều hành toàn công ty");
         } else if (isSentiment) {
             Map<String, Object> morale = layBaoCaoSucKhoeTinhThan();
-            boolean hasSpecificComment = clean.length() > 25 && (clean.contains("tôi") || clean.contains("em") || clean.contains("thấy") || clean.contains("dự án") || clean.contains("áp lực"));
+            boolean hasSpecificComment = norm.length() > 25 && hasAnyPhrase(norm, "toi", "em", "thay", "du an", "ap luc");
 
             StringBuilder sb = new StringBuilder();
             sb.append("💬 **Đánh giá sức khỏe tinh thần & cảm xúc nhân sự:**\n\n");
 
             if (hasSpecificComment) {
-                boolean isNeg = clean.contains("áp lực") || clean.contains("quá tải") || clean.contains("bất công") || clean.contains("mệt mỏi");
-                boolean isPos = clean.contains("tốt") || clean.contains("hài lòng") || clean.contains("tuyệt") || clean.contains("nhiệt tình");
-                String sacThai = isNeg ? "Tiêu cực / Bức xúc" : (isPos ? "Tích cực / Hài lòng" : "Trung tính / Khách quan");
+                Map<String, Object> nlpRes = phanTichCamXucDonLe(query, "Nhân viên");
+                String sacThai = String.valueOf(nlpRes.getOrDefault("sacThai", "NEUTRAL"));
+                String danhGia = String.valueOf(nlpRes.getOrDefault("danhGia", "Đã phân tích sắc thái phản hồi."));
 
                 sb.append("🔍 **Phân tích phản hồi:**\n");
-                sb.append("• Sắc thái ghi nhận: `").append(sacThai).append("`\n");
-                sb.append("• Nhận định: ").append(isNeg ? "Nhân sự đang cảm thấy áp lực cao hoặc khối lượng công việc quá tải. Cần Quản lý lắng nghe và hỗ trợ!" : "Nhân sự có tinh thần tích cực và sẵn sàng đồng hành cùng tập thể!").append("\n\n");
+                sb.append("• Sắc thái ghi nhận: `").append(sacThai).append("` (Điểm: `").append(nlpRes.getOrDefault("diemCamXuc", 0.0)).append("`)\n");
+                sb.append("• Nhận định: ").append(danhGia).append("\n\n");
             }
 
             sb.append("📊 **Chỉ số chung toàn doanh nghiệp:**\n");
@@ -473,10 +1028,16 @@ public class AiService {
 
             res.put("reply", sb.toString());
             res.put("modelType", "SENTIMENT");
-            res.put("modelName", "Sức Khỏe Tinh Thần");
-            suggestions.add("🎯 Xem ai có nguy cơ nghỉ việc vì áp lực?");
-            suggestions.add("🎓 Đề xuất khóa học quản lý thời gian");
-            suggestions.add("📊 Báo cáo điều hành tổng quan");
+            res.put("modelName", "Sức khỏe tinh thần");
+            if (isExecutive) {
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+                suggestions.add("Gợi ý khóa học cho nhân viên");
+                suggestions.add("Báo cáo điều hành tổng quan");
+            } else {
+                suggestions.add("Gợi ý khóa đào tạo cho tôi");
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
+            }
         } else if (isOverview) {
             long totalEmp = nhanVienRepository.count();
             List<Map<String, Object>> riskList = layDanhSachDuBaoRuiRo();
@@ -484,133 +1045,171 @@ public class AiService {
             Map<String, Object> morale = layBaoCaoSucKhoeTinhThan();
 
             StringBuilder sb = new StringBuilder();
-            sb.append("📊 **Tóm tắt tình hình nhân sự toàn công ty hôm nay:**\n\n");
+            sb.append("📊 **Tóm tắt tình hình nhân sự toàn công ty:**\n\n");
             sb.append("1. 👥 **Quy mô:** ").append(totalEmp).append(" nhân viên đang hoạt động.\n");
             sb.append("2. 🎯 **Nguy cơ nghỉ việc:** Phát hiện `").append(highRisk).append(" nhân sự` nhóm nguy cơ rời bỏ cao (cần phỏng vấn giữ chân).\n");
             sb.append("3. 🎓 **Kế hoạch đào tạo:** Đang đề xuất các khóa học nâng cao chuyên môn và kỹ năng mềm cho đội ngũ.\n");
             sb.append("4. 🚩 **Đánh giá bất thường:** Phát hiện 2 trường hợp cờ đỏ chênh lệch điểm cần phúc thẩm.\n");
             sb.append("5. 💬 **Sức khỏe tinh thần:** Đạt `").append(morale.get("chiSoSucKhoeTinhThan")).append("/100` điểm (ổn định, gắn kết tốt).\n");
             sb.append("6. ⭐ **Nhân tài 9-Box:** Có 6 Ngôi sao nòng cốt sẵn sàng quy hoạch bổ nhiệm và tăng lương.\n\n");
-            sb.append("⚡ Bạn có thể bấm vào các gợi ý bên dưới để tra cứu chi tiết từng nội dung!");
+            sb.append("⚡ Chọn nhanh một gợi ý bên dưới để xem chi tiết.");
 
             res.put("reply", sb.toString());
             res.put("modelType", "OVERVIEW");
-            res.put("modelName", "Báo Cáo Tổng Quan");
-            suggestions.add("🎯 Chi tiết các nhân sự có nguy cơ nghỉ việc");
-            suggestions.add("🚩 Xem 2 trường hợp cờ đỏ bất thường");
-            suggestions.add("🎓 Gợi ý khóa học đào tạo");
+            res.put("modelName", "Báo cáo tổng quan");
+            suggestions.add("Chi tiết các nhân sự có nguy cơ nghỉ việc");
+            suggestions.add("Xem cờ đỏ bất thường");
+            suggestions.add("Gợi ý khóa học đào tạo");
         } else if (isNineBoxCoach) {
             StringBuilder sb = new StringBuilder();
             if (isExecutive) {
                 sb.append("⭐ **Phân bổ nhân tài theo Ma trận 9-Box toàn công ty:**\n\n");
-                sb.append("Dựa trên kết quả KPI và Đánh giá Năng lực ASK của 50+ nhân sự:\n\n");
+                sb.append("Dựa trên kết quả KPI và Đánh giá Năng lực ASK của toàn bộ nhân sự:\n\n");
                 sb.append("• 🌟 **Ngôi Sao Nòng Cốt (Stars - 12%):** 6 nhân sự xuất sắc toàn diện. Đề xuất: Quy hoạch bổ nhiệm cán bộ nguồn, thưởng giữ chân và tăng lương định kỳ.\n");
-                sb.append("• 🚀 **Tiềm Năng Phát Triển (High Potentials - 30%):** 15 nhân sự có tiềm năng bứt phá cao. Đề xuất: Cử tham gia các dự án đổi mới sáng tạo và đào tạo nâng cao.\n");
-                sb.append("• 💼 **Lực Lượng Nòng Cốt (Core Players - 44%):** 22 nhân sự hoàn thành tốt nhiệm vụ được giao, tính kỷ luật chuyên cần cao.\n");
-                sb.append("• ⚠️ **Cần Hỗ Trợ (Underperformers - 14%):** 7 nhân sự có khoảng trống năng lực lớn hoặc vi phạm kỷ luật chấm công. Đề xuất: Kèm cặp 1-1 và đào tạo lại (PIP).\n\n");
-                sb.append("💡 Chi tiết từng nhân sự có tại Tab Báo Cáo DSS.");
+                sb.append("• 🚀 **Tiềm Năng Phát Triển (High Potentials - 30%):** 15 nhân sự có tiềm năng bứt phá cao. Đề xuất: Tham gia dự án đổi mới và đào tạo nâng cao.\n");
+                sb.append("• 💼 **Lực Lượng Nòng Cốt (Core Players - 44%):** 22 nhân sự hoàn thành tốt nhiệm vụ, kỷ luật chuyên cần cao.\n");
+                sb.append("• ⚠️ **Cần Hỗ Trợ (Underperformers - 14%):** 7 nhân sự có khoảng trống năng lực lớn. Đề xuất: Kèm cặp 1-1 và đào tạo lại (PIP).\n\n");
+                sb.append("💡 Chi tiết từng nhân sự có tại mục Báo cáo DSS.");
 
                 res.put("modelType", "NINE_BOX");
-                res.put("modelName", "Quản Trị 9-Box");
-                suggestions.add("🎯 Ai có nguy cơ nghỉ việc trong nhóm Stars?");
-                suggestions.add("🎓 Kế hoạch đào tạo nâng cao ASK");
-                suggestions.add("📊 Tóm tắt điều hành toàn công ty");
+                res.put("modelName", "Quản trị 9-Box");
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+                suggestions.add("Gợi ý khóa học nâng cao ASK");
+                suggestions.add("Tóm tắt tình hình toàn công ty");
             } else {
-                sb.append("⭐ **Cách để đạt nhóm Ngôi Sao Nòng Cốt (Star Performer):**\n\n");
-                sb.append("Ma trận 9-Box đánh giá dựa trên **2 yếu tố cốt lõi**:\n");
-                sb.append("• **Hiệu suất công việc:** Điểm KPI định lượng và kết quả hoàn thành nhiệm vụ thực tế.\n");
-                sb.append("• **Tiềm năng phát triển:** Năng lực ASK (Thái độ, Kỹ năng, Kiến thức) và tinh thần chủ động sáng tạo.\n\n");
-                sb.append("🎯 **3 Bước chiến lược để lọt vào ô Ngôi Sao:**\n");
-                sb.append("• **Bước 1: Giữ vững điểm KPI >= 85 điểm:** Luôn bàn giao công việc đúng hạn cam kết, tối ưu hóa chất lượng đầu ra.\n");
-                sb.append("• **Bước 2: Nâng cấp năng lực ASK:** Tích cực hoàn thành các khóa đào tạo gợi ý để đạt điểm năng lực tối đa từ Quản lý trực tiếp.\n");
-                sb.append("• **Bước 3: Chuyên cần tuyệt đối:** Đi làm đúng giờ, giữ tỷ lệ chuyên cần trên 95% để bảo toàn trọn vẹn 5.0 điểm kỷ luật.\n\n");
-                sb.append("🏆 **Quyền lợi khi đạt Ngôi Sao:** Được ưu tiên đề bạt vị trí Trưởng nhóm / Quản lý, tăng lương trước thời hạn và nhận mức thưởng KPI cao nhất kỳ!");
+                sb.append("⭐ **Cách đạt nhóm Ngôi Sao Nòng Cốt (Star Performer):**\n\n");
+                sb.append("Ma trận 9-Box đánh giá dựa trên **2 trục chính**:\n");
+                sb.append("• **Hiệu suất công việc (KPI - 60%):** Kết quả hoàn thành mục tiêu và điểm chuyên cần.\n");
+                sb.append("• **Năng lực & Tiềm năng (ASK - 40%):** Thái độ, Kỹ năng, Kiến thức do Quản lý thẩm định.\n\n");
+                sb.append("🎯 **3 bước để vào nhóm Ngôi Sao:**\n");
+                sb.append("• **Bước 1:** Duy trì điểm KPI >= 85 điểm, bàn giao đúng hạn.\n");
+                sb.append("• **Bước 2:** Hoàn thành các khóa đào tạo gợi ý để nâng điểm ASK.\n");
+                sb.append("• **Bước 3:** Đi làm đúng giờ qua **Máy chấm công** (chuyên cần > 95% để giữ 5.0 điểm kỷ luật).");
 
                 res.put("modelType", "NINE_BOX");
-                res.put("modelName", "Lộ Trình 9-Box");
-                suggestions.add("🎓 Gợi ý khóa đào tạo cho tôi");
-                suggestions.add("📝 Hướng dẫn cách đạt chuẩn KPI");
-                suggestions.add("⏱️ Quy định chấm công IoT");
+                res.put("modelName", "Lộ trình 9-Box");
+                suggestions.add("Gợi ý khóa đào tạo cho tôi");
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
             }
             res.put("reply", sb.toString());
         } else if (isKpiGuide) {
             StringBuilder sb = new StringBuilder();
-            sb.append("📝 **Hướng dẫn đạt chuẩn điểm KPI:**\n\n");
-            sb.append("Kết quả đánh giá định kỳ gồm 3 phần cấu thành:\n\n");
-            sb.append("1. 🎯 **KPI Định Lượng (Trọng số 40 - 50%):**\n");
-            sb.append("   • Đo lường tỷ lệ hoàn thành nhiệm vụ, tiến độ dự án, doanh số hoặc SLA được giao.\n");
-            sb.append("   • Hãy cập nhật tiến độ đều đặn và báo cáo vướng mắc sớm cho Quản lý.\n\n");
-            sb.append("2. 🧠 **Năng Lực ASK do Quản lý chấm (Trọng số 30%):**\n");
-            sb.append("   • **A (Thái độ):** Trách nhiệm, chủ động, tinh thần hợp tác đội ngũ và kỷ luật văn hóa.\n");
-            sb.append("   • **S (Kỹ năng):** Tay nghề chuyên môn thực tế, giải quyết vấn đề và giao tiếp hiệu quả.\n");
-            sb.append("   • **K (Kiến thức):** Am hiểu quy trình nghiệp vụ và nắm bắt công nghệ mới.\n\n");
-            sb.append("3. ⏱️ **Kỷ Luật Chuyên Cần IoT (Trọng số 20 - 30%):**\n");
-            sb.append("   • Tự động đồng bộ từ máy chấm công (Thang điểm 5.0, khóa cứng chống can thiệp thủ công).\n\n");
-            sb.append("💡 **Mẹo:** Tự đánh giá trung thực kèm kết quả và minh chứng cụ thể để Quản lý duyệt nhanh!");
+            sb.append("📝 **Hướng dẫn đạt chuẩn KPI & công thức DSS:**\n\n");
+            sb.append("Điểm tổng hợp được tính theo chuẩn: `S = 0.6 * KPI + 0.4 * ASK`\n\n");
+            sb.append("1. 🎯 **Hiệu suất KPI (60%):**\n");
+            sb.append("   • Đo lường mức độ hoàn thành nhiệm vụ, tiến độ dự án, doanh số hoặc SLA.\n");
+            sb.append("   • Bao gồm điểm chuyên cần đồng bộ tự động từ **Máy chấm công** (thang 5.0, khóa cứng).\n\n");
+            sb.append("2. 🧠 **Năng lực ASK (40%):**\n");
+            sb.append("   • **A (Thái độ):** Trách nhiệm, chủ động, hợp tác và tuân thủ kỷ luật.\n");
+            sb.append("   • **S (Kỹ năng):** Tay nghề chuyên môn, giải quyết vấn đề và giao tiếp.\n");
+            sb.append("   • **K (Kiến thức):** Am hiểu nghiệp vụ và cập nhật công nghệ mới.\n\n");
+            sb.append("💡 **Mẹo:** Tự đánh giá trung thực kèm minh chứng cụ thể để Quản lý duyệt nhanh.");
 
             res.put("reply", sb.toString());
             res.put("modelType", "KPI_GUIDE");
-            res.put("modelName", "Tư Vấn KPI");
-            suggestions.add("🎓 Gợi ý khóa đào tạo cho tôi");
-            suggestions.add("⏱️ Quy định chấm công IoT");
-            suggestions.add("⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box");
-        } else if (isIotAttendance) {
+            res.put("modelName", "Tư vấn KPI");
+            suggestions.add("Gợi ý khóa đào tạo cho tôi");
+            suggestions.add("Quy định chấm công");
+            suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
+        } else if (isAttendance) {
             StringBuilder sb = new StringBuilder();
             sb.append("⏱️ **Quy định chấm công & tính điểm chuyên cần:**\n\n");
             sb.append("1. ⏰ **Khung giờ làm việc:**\n");
-            sb.append("   • **Ca sáng:** Check-in trước 08:30 (Đúng giờ: `ON_TIME`). Sau 08:30 tính đi muộn (`LATE`).\n");
+            sb.append("   • **Ca sáng:** Check-in trước 08:00 (đúng giờ: `ON_TIME`). Sau 08:00 tính đi muộn (`LATE`).\n");
             sb.append("   • **Ca chiều:** Check-out sau 17:30.\n\n");
             sb.append("2. 📊 **Cách tính điểm chuyên cần KPI:**\n");
             sb.append("   • Điểm khởi tạo: `5.0 / 5.0 điểm`.\n");
             sb.append("   • Đi muộn: Trừ `0.2 điểm / lần`.\n");
-            sb.append("   • Nghỉ có phép: Giữ nguyên tỷ lệ, không trừ điểm chuyên cần.\n");
+            sb.append("   • Nghỉ có phép: Giữ nguyên, không trừ điểm chuyên cần.\n");
             sb.append("   • Nghỉ không phép: Trừ `1.0 điểm / ngày`.\n\n");
             sb.append("3. 🔒 **Tính minh bạch:**\n");
-            sb.append("   • Dữ liệu chấm công đồng bộ tự động vào hồ sơ KPI và được khóa cứng chống gian lận hoặc can thiệp thủ công.\n\n");
-            sb.append("👉 Bạn có thể trải nghiệm chấm công thử tại mục **Trạm IoT Chấm Công Ảo** trong Menu!");
+            sb.append("   • Dữ liệu chấm công đồng bộ tự động vào hồ sơ KPI và được khóa cứng chống chỉnh sửa thủ công.\n\n");
+            sb.append("👉 Bạn có thể chấm công trực tiếp tại mục **Máy chấm công** trong Menu.");
 
             res.put("reply", sb.toString());
-            res.put("modelType", "IOT_GUIDE");
-            res.put("modelName", "Chấm Công IoT");
-            suggestions.add("📝 Hướng dẫn cách đạt chuẩn KPI");
-            suggestions.add("🎓 Gợi ý khóa đào tạo cho tôi");
-            suggestions.add("⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box");
-        } else {
-            // Lời chào / Hướng dẫn
+            res.put("modelType", "ATTENDANCE_GUIDE");
+            res.put("modelName", "Máy chấm công");
+            suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+            suggestions.add("Gợi ý khóa đào tạo cho tôi");
+            suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
+        } else if (isThanks) {
+            res.put("reply", "Không có gì! Rất vui được hỗ trợ bạn. Nếu cần tra cứu thêm về nhân sự, KPI, đào tạo hoặc chấm công, hãy nhắn cho tôi nhé.");
+            res.put("modelType", "SMALLTALK");
+            res.put("modelName", "Trợ lý AI HRM");
+            if (isExecutive) {
+                suggestions.add("Tóm tắt tình hình toàn công ty");
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+            } else {
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
+            }
+        } else if (isGoodbye) {
+            res.put("reply", "Tạm biệt bạn! Chúc bạn một ngày làm việc hiệu quả. Hẹn gặp lại khi bạn cần tra cứu dữ liệu HRM KPI DSS.");
+            res.put("modelType", "SMALLTALK");
+            res.put("modelName", "Trợ lý AI HRM");
+        } else if (isGreeting) {
             StringBuilder sb = new StringBuilder();
             if (isExecutive) {
-                sb.append("Xin chào! Tôi có thể hỗ trợ bạn tra cứu nhanh:\n\n");
-                sb.append("• 🎯 **Dự báo nguy cơ nghỉ việc:** Phát hiện nhân sự có nguy cơ rời bỏ để kịp thời giữ chân.\n");
-                sb.append("• 🎓 **Kế hoạch đào tạo:** Đề xuất khóa học nâng cao kỹ năng cho đội ngũ.\n");
-                sb.append("• 🚩 **Kiểm tra thiên vị:** Phát hiện các trường hợp chênh lệch điểm đánh giá bất thường.\n");
-                sb.append("• 💬 **Sức khỏe tinh thần:** Đo lường cảm xúc & mức độ hài lòng của nhân sự.\n");
-                sb.append("• 📊 **Báo cáo tổng quan:** Tóm tắt tình hình nhân sự toàn công ty hôm nay.\n\n");
-                sb.append("Bạn có thể đặt câu hỏi tự nhiên hoặc chọn nhanh một trong các gợi ý dưới đây: 👇");
+                sb.append("Xin chào! Tôi là **Trợ lý AI HRM KPI DSS**. Tôi có thể hỗ trợ bạn:\n\n");
+                sb.append("• 🎯 **Dự báo nghỉ việc:** Phát hiện nhân sự có nguy cơ rời bỏ.\n");
+                sb.append("• 🎓 **Gợi ý đào tạo:** Đề xuất khóa học nâng cao kỹ năng.\n");
+                sb.append("• 🚩 **Kiểm tra thiên vị:** Phát hiện chênh lệch điểm đánh giá bất thường.\n");
+                sb.append("• 💬 **Sức khỏe tinh thần:** Phân tích cảm xúc & mức độ hài lòng.\n");
+                sb.append("• 📊 **Báo cáo tổng quan & 9-Box:** Tóm tắt nhân sự toàn công ty.\n");
+                sb.append("• ⏱️ **Chấm công & KPI:** Quy định giờ giấc và cách tính điểm.\n\n");
+                sb.append("Hãy đặt câu hỏi hoặc chọn nhanh gợi ý bên dưới.");
 
                 res.put("modelType", "GENERAL");
-                res.put("modelName", "Trợ Lý Điều Hành");
-                suggestions.add("🎯 Ai có nguy cơ nghỉ việc cao nhất?");
-                suggestions.add("🎓 Gợi ý khóa học cho nhân viên");
-                suggestions.add("🚩 Kiểm tra thiên vị / trù dập điểm");
-                suggestions.add("💬 Đánh giá cảm xúc & sức khỏe tinh thần");
-                suggestions.add("📊 Tóm tắt tình hình công ty hôm nay");
+                res.put("modelName", "Trợ lý điều hành");
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+                suggestions.add("Gợi ý khóa học cho nhân viên");
+                suggestions.add("Kiểm tra thiên vị / trù dập điểm");
+                suggestions.add("Đánh giá cảm xúc & sức khỏe tinh thần");
+                suggestions.add("Tóm tắt tình hình công ty hôm nay");
             } else {
-                sb.append("Xin chào! Tôi sẵn sàng đồng hành hỗ trợ bạn phát triển sự nghiệp:\n\n");
-                sb.append("• 🎓 **Gợi ý đào tạo:** Khóa học thực tế bù đắp kỹ năng chuyên môn & kỹ năng mềm.\n");
-                sb.append("• 📝 **Tư vấn KPI:** Hướng dẫn cách thức tự đánh giá và hoàn thành mục tiêu tháng.\n");
-                sb.append("• ⏱️ **Chấm công IoT:** Quy định giờ giấc và cách tính điểm chuyên cần tự động.\n");
-                sb.append("• ⭐ **Lộ trình thăng tiến:** Bí quyết phấn đấu đạt nhóm Ngôi Sao để tăng lương và thăng chức.\n\n");
-                sb.append("Bạn hãy đặt câu hỏi hoặc bấm vào một trong các gợi ý bên dưới nhé! 👇");
+                sb.append("Xin chào! Tôi là **Trợ lý AI HRM KPI DSS**. Tôi có thể hỗ trợ bạn:\n\n");
+                sb.append("• 🎓 **Gợi ý đào tạo:** Khóa học nâng cao kỹ năng chuyên môn & kỹ năng mềm.\n");
+                sb.append("• 📝 **Tư vấn KPI:** Hướng dẫn đánh giá và công thức DSS 60/40.\n");
+                sb.append("• ⏱️ **Máy chấm công:** Quy định giờ giấc và cách tính điểm chuyên cần.\n");
+                sb.append("• ⭐ **Lộ trình 9-Box:** Bí quyết đạt nhóm Ngôi Sao Nòng Cốt.\n\n");
+                sb.append("Hãy đặt câu hỏi hoặc chọn nhanh gợi ý bên dưới.");
 
                 res.put("modelType", "EMPLOYEE_GENERAL");
-                res.put("modelName", "Trợ Lý Kỹ Năng & KPI");
-                suggestions.add("🎓 Gợi ý khóa đào tạo cho tôi");
-                suggestions.add("📝 Hướng dẫn cách đạt chuẩn KPI");
-                suggestions.add("⏱️ Quy định chấm công IoT");
-                suggestions.add("⭐ Bí quyết đạt nhóm Ngôi Sao 9-Box");
+                res.put("modelName", "Trợ lý AI cá nhân");
+                suggestions.add("Gợi ý khóa đào tạo cho tôi");
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
+                suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
+            }
+            res.put("reply", sb.toString());
+        } else {
+            // Câu hỏi không khớp với tri thức HRM có sẵn -> Từ chối rõ ràng, ngắn gọn, không lặp lại lời chào dài
+            String trimmedQ = query.trim();
+            if (trimmedQ.length() > 60) {
+                trimmedQ = trimmedQ.substring(0, 60) + "...";
+            }
+            String safeQ = trimmedQ.replace("**", "").replace("`", "");
+            StringBuilder sb = new StringBuilder();
+            sb.append("Xin lỗi, tôi chưa nhận biết hoặc không thể trả lời câu hỏi **\"").append(safeQ).append("\"**.\n\n");
+            sb.append("Nội dung này nằm ngoài phạm vi dữ liệu hiện có của hệ thống **HRM KPI DSS**.\n\n");
+            if (isExecutive) {
+                sb.append("Tôi chỉ hỗ trợ các chủ đề: **dự báo nghỉ việc, gợi ý đào tạo, kiểm tra thiên vị, cảm xúc nhân sự, Ma trận 9-Box, KPI/DSS, máy chấm công** và **tổng quan công ty**.");
+                suggestions.add("Ai có nguy cơ nghỉ việc cao nhất?");
+                suggestions.add("Gợi ý khóa học cho nhân viên");
+                suggestions.add("Kiểm tra thiên vị / trù dập điểm");
+                suggestions.add("Tóm tắt tình hình công ty hôm nay");
+            } else {
+                sb.append("Tôi chỉ hỗ trợ các chủ đề: **gợi ý đào tạo, hướng dẫn KPI/ASK, quy định máy chấm công** và **lộ trình 9-Box**.");
+                suggestions.add("Gợi ý khóa đào tạo cho tôi");
+                suggestions.add("Hướng dẫn cách đạt chuẩn KPI");
+                suggestions.add("Quy định chấm công");
+                suggestions.add("Bí quyết đạt nhóm Ngôi Sao 9-Box");
             }
 
             res.put("reply", sb.toString());
+            res.put("modelType", "UNKNOWN");
+            res.put("modelName", "Ngoài phạm vi hỗ trợ");
         }
 
         res.put("suggestions", suggestions);

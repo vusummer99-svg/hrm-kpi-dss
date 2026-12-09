@@ -63,27 +63,55 @@ public class KpiService {
         return khungNangLucRepository.findByIdChucVu(idChucVu);
     }
 
+    public Optional<PhieuDanhGia> timPhieuTheoId(Integer idPhieuDanhGia) {
+        return phieuDanhGiaRepository.findById(idPhieuDanhGia);
+    }
+
+    public boolean nhanVienThuocPhongBan(Integer idNhanVien, Integer idPhongBan) {
+        if (idNhanVien == null || idPhongBan == null) return false;
+        return nhanVienRepository.findById(idNhanVien)
+                .map(nv -> idPhongBan.equals(nv.getIdPhongBan()))
+                .orElse(false);
+    }
+
     public List<PhieuDanhGia> layPhieuDanhGiaTheoNhanVien(Integer idNhanVien) {
         return phieuDanhGiaRepository.findByIdNhanVien(idNhanVien);
     }
 
-    public List<Map<String, Object>> layDanhSachPhieuTheoNguoiDanhGia(Integer idNguoiDanhGia) {
-        List<PhieuDanhGia> phieus;
-        // Nếu là Giám đốc (ID = 1 hoặc admin), lấy toàn bộ danh sách để giám sát
-        if (idNguoiDanhGia != null && (idNguoiDanhGia == 1 || idNguoiDanhGia == 999)) {
-            phieus = phieuDanhGiaRepository.findAll();
-        } else {
-            phieus = phieuDanhGiaRepository.findByIdNguoiDanhGia(idNguoiDanhGia);
-            if (phieus == null || phieus.isEmpty()) {
-                // Nếu Trưởng phòng (ID 18) chưa có phiếu gán trực tiếp, lấy toàn bộ phiếu của phòng ban 1 (Khối CNTT)
-                List<Integer> empIds = nhanVienRepository.findByIdPhongBan(1)
-                        .stream().map(NhanVien::getIdNhanVien).toList();
-                phieus = phieuDanhGiaRepository.findAll().stream()
-                        .filter(p -> empIds.contains(p.getIdNhanVien()))
-                        .toList();
-            }
-        }
+    /**
+     * Trả danh sách phiếu cấp dưới cho Trưởng phòng (chỉ gồm phiếu mình được phân công chấm
+     * hoặc nhân viên cùng phòng ban, luôn loại trừ phiếu của chính Trưởng phòng).
+     */
+    public List<Map<String, Object>> layDanhSachPhieuChoTruongPhong(Integer managerId, Integer deptId) {
+        Set<Integer> deptEmpIds = (deptId != null)
+                ? nhanVienRepository.findByIdPhongBan(deptId).stream()
+                        .map(NhanVien::getIdNhanVien)
+                        .collect(Collectors.toSet())
+                : Collections.emptySet();
 
+        List<PhieuDanhGia> phieus = phieuDanhGiaRepository.findAll().stream()
+                .filter(p -> managerId == null || !managerId.equals(p.getIdNhanVien()))
+                .filter(p -> (managerId != null && managerId.equals(p.getIdNguoiDanhGia()))
+                        || deptEmpIds.contains(p.getIdNhanVien()))
+                .toList();
+        return enrichPhieuList(phieus);
+    }
+
+    /**
+     * Trả toàn bộ phiếu đánh giá (chỉ dùng cho GIAM_DOC; tùy chọn loại trừ phiếu của chính người gọi).
+     */
+    public List<Map<String, Object>> layTatCaPhieuDanhGia(Integer excludeEmployeeId) {
+        List<PhieuDanhGia> phieus = phieuDanhGiaRepository.findAll().stream()
+                .filter(p -> excludeEmployeeId == null || !excludeEmployeeId.equals(p.getIdNhanVien()))
+                .toList();
+        return enrichPhieuList(phieus);
+    }
+
+    public List<Map<String, Object>> layTatCaPhieuDanhGia() {
+        return layTatCaPhieuDanhGia(null);
+    }
+
+    private List<Map<String, Object>> enrichPhieuList(List<PhieuDanhGia> phieus) {
         Map<Integer, NhanVien> nvMap = nhanVienRepository.findAll().stream()
                 .collect(Collectors.toMap(NhanVien::getIdNhanVien, Function.identity(), (a, b) -> a));
         Map<Integer, PhongBan> pbMap = phongBanRepository.findAll().stream()
@@ -108,6 +136,7 @@ public class KpiService {
             if (nv != null) {
                 row.put("hoTen", nv.getHoTen());
                 row.put("email", nv.getEmail());
+                row.put("idPhongBan", nv.getIdPhongBan());
                 row.put("thamNienChiTiet", nv.getThamNienChiTiet());
                 PhongBan pb = pbMap.get(nv.getIdPhongBan());
                 row.put("tenPhongBan", pb != null ? pb.getTenPhongBan() : "N/A");
@@ -118,10 +147,6 @@ public class KpiService {
             res.add(row);
         }
         return res;
-    }
-
-    public List<Map<String, Object>> layTatCaPhieuDanhGia() {
-        return layDanhSachPhieuTheoNguoiDanhGia(1);
     }
 
     public Map<String, Object> layChiTietPhieu(Integer idPhieuDanhGia) {
@@ -289,16 +314,29 @@ public class KpiService {
         PhieuDanhGia phieu = phieuDanhGiaRepository.findById(idPhieu)
                 .orElseThrow(() -> new RuntimeException("Không tìm thấy phiếu ID: " + idPhieu));
 
+        String rootComment = nhanXetChung != null ? nhanXetChung.trim() : "";
+        boolean hasItemComment = hasNonBlankItemField(danhSachDiem, "nhanXetTuCham");
+        boolean[] appliedRootComment = { false };
+
         if (danhSachDiem != null) {
             for (Map<String, Object> item : danhSachDiem) {
                 Integer idChiTiet = item.get("idChiTiet") != null ? ((Number) item.get("idChiTiet")).intValue() : null;
                 if (idChiTiet == null) continue;
 
                 chiTietDanhGiaRepository.findById(idChiTiet).ifPresent(ct -> {
+                    if (!idPhieu.equals(ct.getIdPhieuDanhGia())) {
+                        return; // Chặn sửa chéo chi tiết thuộc phiếu khác (IDOR)
+                    }
                     if (item.get("diemTuCham") != null) {
                         ct.setDiemTuCham(new BigDecimal(item.get("diemTuCham").toString()));
                     }
-                    if (item.get("nhanXetTuCham") != null) {
+                    String itemComment = item.get("nhanXetTuCham") != null ? item.get("nhanXetTuCham").toString().trim() : "";
+                    if (!itemComment.isEmpty()) {
+                        ct.setNhanXetTuCham(itemComment);
+                    } else if (!hasItemComment && !rootComment.isEmpty() && !appliedRootComment[0]) {
+                        ct.setNhanXetTuCham(rootComment);
+                        appliedRootComment[0] = true;
+                    } else if (item.get("nhanXetTuCham") != null) {
                         ct.setNhanXetTuCham(item.get("nhanXetTuCham").toString());
                     }
                     if (item.get("ketQuaThucTe") != null) {
@@ -306,6 +344,14 @@ public class KpiService {
                     }
                     chiTietDanhGiaRepository.save(ct);
                 });
+            }
+        }
+        if (!hasItemComment && !rootComment.isEmpty() && !appliedRootComment[0]) {
+            List<ChiTietDanhGia> existingDetails = chiTietDanhGiaRepository.findByIdPhieuDanhGia(idPhieu);
+            if (!existingDetails.isEmpty()) {
+                ChiTietDanhGia first = existingDetails.get(0);
+                first.setNhanXetTuCham(rootComment);
+                chiTietDanhGiaRepository.save(first);
             }
         }
 
@@ -321,22 +367,43 @@ public class KpiService {
         PhieuDanhGia phieu = phieuDanhGiaRepository.findById(idPhieu)
                 .orElseThrow(() -> new RuntimeException("Không tìm thấy phiếu ID: " + idPhieu));
 
+        String rootComment = nhanXetQuanLy != null ? nhanXetQuanLy.trim() : "";
+        boolean hasItemComment = hasNonBlankItemField(danhSachDiem, "nhanXetQuanLy");
+        boolean[] appliedRootComment = { false };
+
         if (danhSachDiem != null) {
             for (Map<String, Object> item : danhSachDiem) {
                 Integer idChiTiet = item.get("idChiTiet") != null ? ((Number) item.get("idChiTiet")).intValue() : null;
                 if (idChiTiet == null) continue;
 
                 chiTietDanhGiaRepository.findById(idChiTiet).ifPresent(ct -> {
+                    if (!idPhieu.equals(ct.getIdPhieuDanhGia())) {
+                        return; // Chặn chấm chéo chi tiết thuộc phiếu khác (IDOR)
+                    }
                     if (item.get("diemQuanLyCham") != null) {
                         BigDecimal diem = new BigDecimal(item.get("diemQuanLyCham").toString());
                         ct.setDiemQuanLyCham(diem);
                         ct.setDiemTongKet(diem); // Điểm tổng kết mặc định chốt theo Quản lý
                     }
-                    if (item.get("nhanXetQuanLy") != null) {
+                    String itemComment = item.get("nhanXetQuanLy") != null ? item.get("nhanXetQuanLy").toString().trim() : "";
+                    if (!itemComment.isEmpty()) {
+                        ct.setNhanXetQuanLy(itemComment);
+                    } else if (!hasItemComment && !rootComment.isEmpty() && !appliedRootComment[0]) {
+                        ct.setNhanXetQuanLy(rootComment);
+                        appliedRootComment[0] = true;
+                    } else if (item.get("nhanXetQuanLy") != null) {
                         ct.setNhanXetQuanLy(item.get("nhanXetQuanLy").toString());
                     }
                     chiTietDanhGiaRepository.save(ct);
                 });
+            }
+        }
+        if (!hasItemComment && !rootComment.isEmpty() && !appliedRootComment[0]) {
+            List<ChiTietDanhGia> existingDetails = chiTietDanhGiaRepository.findByIdPhieuDanhGia(idPhieu);
+            if (!existingDetails.isEmpty()) {
+                ChiTietDanhGia first = existingDetails.get(0);
+                first.setNhanXetQuanLy(rootComment);
+                chiTietDanhGiaRepository.save(first);
             }
         }
 
@@ -352,5 +419,17 @@ public class KpiService {
         res.put("phieu", phieuDanhGiaRepository.findById(idPhieu).orElse(phieu));
         res.put("ketQuaDss", ketQuaDss);
         return res;
+    }
+
+    private boolean hasNonBlankItemField(List<Map<String, Object>> items, String key) {
+        if (items == null) return false;
+        for (Map<String, Object> item : items) {
+            if (item == null) continue;
+            Object val = item.get(key);
+            if (val != null && !val.toString().trim().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 }

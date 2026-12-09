@@ -45,106 +45,42 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _isLoading = true);
 
     try {
-      // 1. Thử xác thực trực tiếp qua Backend API /api/auth/login
-      String? quickRole;
-      if (username.toLowerCase() == 'admin') quickRole = 'ADMIN';
-      if (username.toLowerCase() == 'bgd' ||
-          username.toLowerCase() == 'giamdoc') {
-        quickRole = 'GIAM_DOC';
-      }
-      if (username.toLowerCase() == 'truongphong') quickRole = 'TRUONG_PHONG';
-
-      final loginResult = await _api.login(
-        username,
-        password,
-        quickRole: quickRole,
-      );
+      // Xác thực trực tiếp qua Backend API /api/auth/login (không bypass khi lỗi)
+      final loginResult = await _api.login(username, password);
       if (loginResult['success'] == true && loginResult['user'] != null) {
         widget.onLoginSuccess(loginResult['user'] as NhanVien);
         return;
       }
 
-      // 2. Dự phòng: Kiểm tra danh sách nhân sự nếu login API trả về lỗi hoặc chế độ offline
-      final employees = await _api.getAllEmployees();
-      final user = employees.firstWhere(
-        (e) => e.tenDangNhap.toLowerCase() == username.toLowerCase(),
-        orElse: () {
-          if (username.toLowerCase() == 'bgd' ||
-              username.toLowerCase() == 'giamdoc') {
-            return NhanVien(
-              idNhanVien: 888,
-              tenDangNhap: username,
-              matKhau: '123456',
-              hoTen: 'TS. Nguyễn Thế Anh (Ban Giám Đốc)',
-              email: 'bod@company.com',
-              gioiTinh: 'Nam',
-              tuoi: 48,
-              idVaiTro: 2, // Ban Giám Đốc
-              idPhongBan: 1,
-              idChucVu: 1,
-            );
-          } else if (username.toLowerCase() == 'admin') {
-            return NhanVien(
-              idNhanVien: 999,
-              tenDangNhap: username,
-              matKhau: '123456',
-              hoTen: 'Quản Trị Viên Hệ Thống (Admin)',
-              email: 'admin@company.com',
-              gioiTinh: 'Nam',
-              tuoi: 35,
-              idVaiTro: 1, // Admin
-              idPhongBan: 1,
-              idChucVu: 1,
-            );
-          } else if (username.toLowerCase() == 'truongphong') {
-            return NhanVien(
-              idNhanVien: 18,
-              tenDangNhap: username,
-              matKhau: '123456',
-              hoTen: 'Trần Quốc Toản (Trưởng Phòng)',
-              email: 'toan.tq@company.com',
-              gioiTinh: 'Nam',
-              tuoi: 38,
-              idVaiTro: 3, // Trưởng phòng
-              idPhongBan: 1,
-              idChucVu: 1,
-            );
-          }
-          return NhanVien(
-            idNhanVien: 99,
-            tenDangNhap: username,
-            matKhau: '123456',
-            hoTen: 'Nhân Viên Thử Nghiệm ($username)',
-            email: '$username@company.com',
-            gioiTinh: 'Nam',
-            tuoi: 28,
-            idVaiTro: 4, // Nhân viên
-            namTaiCongTy: 3,
-            tongNamKinhNghiem: 5,
-            khoangCachDiLam: 8,
-          );
-        },
-      );
-
-      if (password == '123456' ||
-          (user.matKhau != null && user.matKhau == password)) {
-        widget.onLoginSuccess(user);
-      } else {
-        if (!mounted) return;
-        showDialog(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('Đăng Nhập Thất Bại'),
-            content: const Text('Mật khẩu không chính xác! (Mặc định: 123456)'),
-            actions: [
+      if (!mounted) return;
+      final isNetworkError = loginResult['networkError'] == true;
+      final errMsg = (loginResult['message'] ?? 'Tài khoản hoặc mật khẩu không chính xác.').toString();
+      showDialog(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text(isNetworkError ? 'Lỗi Kết Nối Server' : 'Đăng Nhập Thất Bại'),
+          content: Text(errMsg),
+          actions: [
+            if (isNetworkError)
               TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('Đóng'),
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => const SettingsScreen(),
+                    ),
+                  );
+                },
+                child: const Text('Đổi IP Backend'),
               ),
-            ],
-          ),
-        );
-      }
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
+            ),
+          ],
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       showDialog(
@@ -152,7 +88,7 @@ class _LoginScreenState extends State<LoginScreen> {
         builder: (ctx) => AlertDialog(
           title: const Text('Lỗi Kết Nối Server'),
           content: Text(
-            'Không kết nối được server (${_api.baseUrl}).\nĐổi IP hoặc dùng Offline?',
+            'Không kết nối được server (${_api.baseUrl}): $e',
           ),
           actions: [
             TextButton(
@@ -167,24 +103,9 @@ class _LoginScreenState extends State<LoginScreen> {
               },
               child: const Text('Đổi IP Backend'),
             ),
-            ElevatedButton(
-              onPressed: () {
-                Navigator.pop(ctx);
-                widget.onLoginSuccess(
-                  NhanVien(
-                    idNhanVien: 1,
-                    tenDangNhap: 'nv01',
-                    hoTen: 'Hoàng Văn Thắng (Demo Offline)',
-                    email: 'nv01@company.com',
-                    gioiTinh: 'Nam',
-                    tuoi: 31,
-                    namTaiCongTy: 6,
-                    tongNamKinhNghiem: 8,
-                    khoangCachDiLam: 6,
-                  ),
-                );
-              },
-              child: const Text('Đăng nhập Demo'),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Đóng'),
             ),
           ],
         ),
@@ -369,183 +290,132 @@ class _LoginScreenState extends State<LoginScreen> {
                           const Divider(color: AppTheme.border),
                           const SizedBox(height: 12),
 
-                          // Quick logins
+                          // Quick logins theo vai trò (lưới 2x2 gọn gàng)
                           const Text(
-                            'Tài khoản mẫu nhanh:',
+                            'Đăng nhập nhanh theo vai trò:',
                             style: TextStyle(
-                              fontSize: 12,
+                              fontSize: 12.5,
                               color: AppTheme.textMuted,
-                              fontWeight: FontWeight.w500,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
-                          const SizedBox(height: 8),
+                          const SizedBox(height: 10),
                           Row(
                             children: [
                               Expanded(
-                                child: OutlinedButton(
-                                  onPressed: () => _loginQuick('nv01'),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                  child: const Text('nv01 (Star)'),
+                                child: _buildQuickRoleButton(
+                                  label: 'Admin',
+                                  username: 'admin',
+                                  icon: Icons.shield_rounded,
+                                  color: Colors.red.shade600,
                                 ),
                               ),
-                              const SizedBox(width: 8),
+                              const SizedBox(width: 10),
                               Expanded(
-                                child: OutlinedButton(
-                                  onPressed: () => _loginQuick('nv02'),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                  child: const Text('nv02 (High-Pot)'),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: OutlinedButton(
-                                  onPressed: () => _loginQuick('nv03'),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 8,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                  child: const Text('nv03 (Core)'),
+                                child: _buildQuickRoleButton(
+                                  label: 'Giám Đốc',
+                                  username: 'giamdoc',
+                                  icon: Icons.admin_panel_settings_rounded,
+                                  color: Colors.amber.shade800,
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 8),
+                          const SizedBox(height: 10),
                           Row(
                             children: [
                               Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () => _loginQuick('admin'),
-                                  icon: const Icon(
-                                    Icons.shield_rounded,
-                                    size: 14,
-                                    color: Colors.red,
-                                  ),
-                                  label: const Text(
-                                    'Admin',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 6,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
+                                child: _buildQuickRoleButton(
+                                  label: 'Trưởng Phòng',
+                                  username: 'truongphong',
+                                  icon: Icons.badge_rounded,
+                                  color: Colors.indigo.shade600,
                                 ),
                               ),
-                              const SizedBox(width: 8),
+                              const SizedBox(width: 10),
                               Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () => _loginQuick('truongphong'),
-                                  icon: const Icon(
-                                    Icons.badge_rounded,
-                                    size: 14,
-                                    color: Colors.indigo,
-                                  ),
-                                  label: const Text(
-                                    'Trưởng Phòng',
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 6,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(8),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 8),
-                          SizedBox(
-                            width: double.infinity,
-                            child: OutlinedButton.icon(
-                              onPressed: () => _loginQuick('bgd'),
-                              icon: const Icon(
-                                Icons.admin_panel_settings_rounded,
-                                size: 16,
-                                color: Colors.amber,
-                              ),
-                              label: const Text(
-                                'Đăng nhập BOD',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                  fontSize: 12,
-                                ),
-                              ),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: AppTheme.primaryDark,
-                                side: const BorderSide(
+                                child: _buildQuickRoleButton(
+                                  label: 'Nhân Viên',
+                                  username: 'nv01',
+                                  icon: Icons.person_rounded,
                                   color: AppTheme.primary,
-                                  width: 1.2,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 8,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
                                 ),
                               ),
-                            ),
+                            ],
                           ),
                         ],
                       ),
                     ),
                   ),
 
-                  const SizedBox(height: 20),
-
-                  // Server settings shortcut
-                  TextButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (context) => const SettingsScreen(),
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.settings_ethernet_rounded, size: 18),
-                    label: Text(
-                      'Cấu hình IP Backend (${_api.baseUrl})',
-                      style: const TextStyle(
-                        fontSize: 13,
-                        color: AppTheme.textSecondary,
-                      ),
-                    ),
-                  ),
+                  const SizedBox(height: 12),
                 ],
               ),
             ),
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _buildQuickRoleButton({
+    required String label,
+    required String username,
+    required IconData icon,
+    required Color color,
+  }) {
+    return OutlinedButton(
+      onPressed: _isLoading ? null : () => _loginQuick(username),
+      style: OutlinedButton.styleFrom(
+        foregroundColor: AppTheme.textPrimary,
+        backgroundColor: color.withValues(alpha: 0.04),
+        side: BorderSide(color: color.withValues(alpha: 0.32), width: 1.1),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+        ),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: color.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(icon, size: 18, color: color),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+                Text(
+                  '@$username',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: AppTheme.textMuted,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

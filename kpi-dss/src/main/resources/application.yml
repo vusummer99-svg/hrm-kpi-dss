@@ -9,9 +9,9 @@ spring:
       max-file-size: 10MB
       max-request-size: 10MB
   datasource:
-    url: jdbc:sqlserver://localhost:1433;databaseName=HRM_KPI_DSS;encrypt=true;trustServerCertificate=true
-    username: sa
-    password: "123456"
+    url: ${HRM_DB_URL:jdbc:sqlserver://localhost:1433;databaseName=HRM_KPI_DSS;encrypt=true;trustServerCertificate=true}
+    username: ${HRM_DB_USERNAME:sa}
+    password: ${HRM_DB_PASSWORD:123456}
   jpa:
     hibernate:
       ddl-auto: none
@@ -19,3 +19,17 @@ spring:
     properties:
       hibernate:
         format_sql: true
+
+app:
+  auth:
+    secret: ${HRM_AUTH_SECRET:HRM_KPI_DSS_HS256_SECRET_KEY_2026_SECURE}
+    ttl-hours: 24
+  ai:
+    base-url: ${HRM_AI_BASE_URL:http://127.0.0.1:8000}
+    internal-key: ${HRM_AI_INTERNAL_KEY:HRM_AI_INTERNAL_SECRET_2026}
+  iot:
+    api-key: ${HRM_IOT_API_KEY:HRM_IOT_SECRET_2026}
+    work-start-time: "08:00"
+  storage:
+    import-dir: E:/file_nhap
+    export-dir: E:/file_xuat

@@ -87,7 +87,7 @@ public class PdfNhanVienService {
                 cs.showText("Dành cho Quản trị viên (ADMIN) • Tải lên tại mục Quản lý Nhân sự -> Nhập Từ PDF");
                 cs.endText();
 
-                y -= 68f;
+                y -= 60f;
 
                 List<Map<String, String>> samples = List.of(
                         orderedSample("HỒ SƠ NHÂN VIÊN #1",
@@ -105,7 +105,7 @@ public class PdfNhanVienService {
                 );
 
                 for (Map<String, String> emp : samples) {
-                    float boxHeight = 190f;
+                    float boxHeight = 204f;
                     cs.setNonStrokingColor(new Color(248, 250, 252));
                     cs.addRect(margin, y - boxHeight, pageW - 2 * margin, boxHeight);
                     cs.fill();
@@ -114,7 +114,7 @@ public class PdfNhanVienService {
                     cs.addRect(margin, y - boxHeight, pageW - 2 * margin, boxHeight);
                     cs.stroke();
 
-                    float curY = y - 18f;
+                    float curY = y - 16f;
                     cs.beginText();
                     cs.setNonStrokingColor(new Color(37, 99, 235));
                     cs.setFont(fontBold, 11);
@@ -122,7 +122,7 @@ public class PdfNhanVienService {
                     cs.showText(emp.get("_title"));
                     cs.endText();
 
-                    curY -= 18f;
+                    curY -= 17f;
                     for (Map.Entry<String, String> entry : emp.entrySet()) {
                         if ("_title".equals(entry.getKey())) continue;
                         cs.beginText();
@@ -131,9 +131,9 @@ public class PdfNhanVienService {
                         cs.newLineAtOffset(margin + 14, curY);
                         cs.showText(entry.getKey() + ": " + entry.getValue());
                         cs.endText();
-                        curY -= 13.5f;
+                        curY -= 13f;
                     }
-                    y -= (boxHeight + 14f);
+                    y -= (boxHeight + 10f);
                 }
             }
 
@@ -515,7 +515,7 @@ public class PdfNhanVienService {
                 .orElse(list.isEmpty() ? 3 : list.get(list.size() - 1).getIdVaiTro());
     }
 
-    private PDType0Font loadFont(PDDocument doc, String classpath, String fallbackWinPath) throws Exception {
+    public static PDType0Font loadFont(PDDocument doc, String classpath, String fallbackWinPath) throws Exception {
         try {
             ClassPathResource res = new ClassPathResource(classpath);
             if (res.exists()) {

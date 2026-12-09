@@ -8,8 +8,13 @@ import '../theme/app_theme.dart';
 
 class ResultScreen extends StatefulWidget {
   final NhanVien user;
+  final bool isReadOnlyPreview;
 
-  const ResultScreen({super.key, required this.user});
+  const ResultScreen({
+    super.key,
+    required this.user,
+    this.isReadOnlyPreview = false,
+  });
 
   @override
   State<ResultScreen> createState() => _ResultScreenState();
@@ -18,21 +23,40 @@ class ResultScreen extends StatefulWidget {
 class _ResultScreenState extends State<ResultScreen> {
   final ApiService _api = ApiService();
   DssResult? _dss;
+  double _weightKpi = 0.60;
+  double _weightAsk = 0.40;
   bool _isLoading = true;
+
+  bool get _isAdminRestricted =>
+      widget.isReadOnlyPreview ||
+      widget.user.idVaiTro == 1 ||
+      widget.user.tenDangNhap.toLowerCase() == 'admin';
 
   @override
   void initState() {
     super.initState();
-    _loadDss();
+    if (_isAdminRestricted) {
+      _isLoading = false;
+    } else {
+      _loadDss();
+    }
   }
 
   Future<void> _loadDss() async {
     setState(() => _isLoading = true);
     try {
-      final data = await _api.getDssResult(widget.user.idNhanVien);
+      final results = await Future.wait<dynamic>([
+        _api.getDssResult(widget.user.idNhanVien),
+        _api.getDssConfig(),
+      ]);
       if (mounted) {
+        final cfg = results[1] is Map
+            ? Map<String, dynamic>.from(results[1] as Map)
+            : <String, dynamic>{};
         setState(() {
-          _dss = data;
+          _dss = results[0] as DssResult?;
+          _weightKpi = (cfg['trongSoKpi'] as num?)?.toDouble() ?? 0.60;
+          _weightAsk = (cfg['trongSoAsk'] as num?)?.toDouble() ?? 0.40;
           _isLoading = false;
         });
       }
@@ -45,6 +69,31 @@ class _ResultScreenState extends State<ResultScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isAdminRestricted) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.visibility_outlined, size: 56, color: AppTheme.primary),
+              SizedBox(height: 14),
+              Text(
+                'Chế độ xem thử (Chỉ đọc)',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              SizedBox(height: 8),
+              Text(
+                'Tài khoản Quản trị viên (ADMIN) không có phiếu đánh giá KPI cá nhân và không truy cập dữ liệu DSS cá nhân.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: AppTheme.textSecondary, fontSize: 13),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     if (_isLoading) {
       return const Center(child: CircularProgressIndicator());
     }
@@ -187,13 +236,13 @@ class _ResultScreenState extends State<ResultScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceAround,
               children: [
                 _bannerScoreCol(
-                  'KPI (60%)',
+                  'KPI (${(_weightKpi * 100).round()}%)',
                   _dss!.tongDiemKpi.toStringAsFixed(1),
                   Colors.white,
                 ),
                 Container(height: 32, width: 1, color: Colors.white24),
                 _bannerScoreCol(
-                  'ASK (40%)',
+                  'ASK (${(_weightAsk * 100).round()}%)',
                   _dss!.tongDiemNangLuc.toStringAsFixed(1),
                   Colors.white,
                 ),
@@ -288,24 +337,29 @@ class _ResultScreenState extends State<ResultScreen> {
   }
 
   Widget _buildCompetencyBreakdown() {
+    final kpi = _dss!.tongDiemKpi.clamp(0.0, 5.0);
+    final ask = _dss!.tongDiemNangLuc.clamp(0.0, 5.0);
+    final total = _dss!.diemDanhGiaChung.clamp(0.0, 5.0);
+    final kpiPct = (_weightKpi * 100).round();
+    final askPct = (_weightAsk * 100).round();
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(18),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
+            const Row(
               children: [
-                const Icon(
+                Icon(
                   Icons.bar_chart_rounded,
                   color: AppTheme.secondary,
                   size: 22,
                 ),
-                const SizedBox(width: 8),
+                SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Chi Tiết Năng Lực ASK',
-                    style: const TextStyle(
+                    'Chi Tiết Điểm Thành Phần DSS',
+                    style: TextStyle(
                       fontSize: 15,
                       fontWeight: FontWeight.w700,
                       color: AppTheme.textPrimary,
@@ -317,23 +371,23 @@ class _ResultScreenState extends State<ResultScreen> {
             ),
             const SizedBox(height: 16),
             _skillBar(
-              'Kiến thức chuyên môn (Knowledge)',
-              0.85,
-              '4.25 / 5.0',
+              'Hiệu suất KPI (Trọng số $kpiPct%)',
+              kpi / 5.0,
+              '${kpi.toStringAsFixed(2)} / 5.0',
               AppTheme.primary,
             ),
             const SizedBox(height: 12),
             _skillBar(
-              'Kỹ năng giải quyết bài toán (Skill)',
-              0.82,
-              '4.10 / 5.0',
+              'Năng lực ASK (Trọng số $askPct%)',
+              ask / 5.0,
+              '${ask.toStringAsFixed(2)} / 5.0',
               AppTheme.secondary,
             ),
             const SizedBox(height: 12),
             _skillBar(
-              'Thái độ & Trách nhiệm (Attitude)',
-              0.90,
-              '4.50 / 5.0',
+              'Điểm tổng hợp DSS (mốc 9-Box: 3.0 / 4.0)',
+              total / 5.0,
+              '${total.toStringAsFixed(2)} / 5.0',
               AppTheme.success,
             ),
           ],

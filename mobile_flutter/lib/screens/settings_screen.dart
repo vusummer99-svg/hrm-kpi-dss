@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/nhan_vien.dart';
 import '../services/api_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/profile_detail_sheet.dart';
 
 class SettingsScreen extends StatefulWidget {
   final NhanVien? user;
@@ -31,29 +32,93 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _testResult;
   bool _testSuccess = false;
 
-  // Tùy chọn thông báo cá nhân
-  bool _notifyKpiDeadline = true;
-  bool _notifyDssResult = true;
-  bool _notifyIotAttendance = true;
-
-  // Tùy chọn thông báo cho Quản lý & BOD
-  bool _notifySubordinateSubmit = true;
-  bool _notifyTeamAttendanceAlert = true;
-
-  // Tùy chọn thông báo cho BOD
-  bool _notifyAiRiskAnomaly = true;
-
-  // Tùy chọn bảo mật
-  bool _biometricAuth = true;
-  bool _rememberAccount = true;
-
-  // Cấu hình tham số DSS (Dành cho BOD)
+  // Cấu hình tham số DSS động lưu vào dbo.quy_tac_dss (CHỈ GIAM_DOC)
   int _dssRatioOption = 0; // 0: 60/40 (Chuẩn), 1: 70/30 (KPI cao), 2: 50/50 (Cân bằng)
+  bool _isLoadingDssConfig = false;
+  bool _isSavingDssConfig = false;
+  String _dssFormulaText = 'S = 0.60 * KPI + 0.40 * ASK';
+
+  // Hồ sơ đồng bộ mới nhất từ Backend (chỉ đọc)
+  NhanVien? _latestProfile;
+  Map<String, dynamic>? _iotSync;
 
   @override
   void initState() {
     super.initState();
     _urlController = TextEditingController(text: _api.baseUrl);
+    if (widget.user != null) {
+      _loadProfileDetail();
+      _loadDssConfig();
+    }
+  }
+
+  Future<void> _loadProfileDetail() async {
+    final u = widget.user;
+    if (u == null) return;
+    final id = u.idNhanVien;
+    final isSynthetic = id == 999 || id == 888;
+    final results = await Future.wait<dynamic>([
+      isSynthetic ? Future<NhanVien?>.value(null) : _api.getEmployeeById(id),
+      _api.getIotKpiSync(id),
+    ]);
+    if (!mounted) return;
+    final fresh = results[0] as NhanVien?;
+    final iot = results[1] is Map ? Map<String, dynamic>.from(results[1] as Map) : <String, dynamic>{};
+    setState(() {
+      if (fresh != null) _latestProfile = fresh;
+      _iotSync = iot.isNotEmpty ? iot : null;
+    });
+  }
+
+  Future<void> _loadDssConfig() async {
+    setState(() => _isLoadingDssConfig = true);
+    final cfg = await _api.getDssConfig();
+    if (!mounted) return;
+    setState(() {
+      _isLoadingDssConfig = false;
+      final opt = cfg['ratioOption'];
+      if (opt is int && opt >= 0 && opt <= 2) {
+        _dssRatioOption = opt;
+      }
+      final formula = cfg['congThuc']?.toString();
+      if (formula != null && formula.isNotEmpty) {
+        _dssFormulaText = formula;
+      }
+    });
+  }
+
+  Future<void> _updateDssRatio(int option, double wKpi, double wAsk) async {
+    if (_isSavingDssConfig || !_isGiamDoc) return;
+    final prevOption = _dssRatioOption;
+    setState(() {
+      _dssRatioOption = option;
+      _isSavingDssConfig = true;
+    });
+    final res = await _api.updateDssConfig(
+      trongSoKpi: wKpi,
+      trongSoAsk: wAsk,
+      recalculateExisting: true,
+    );
+    if (!mounted) return;
+    final ok = res['success'] == true;
+    setState(() {
+      _isSavingDssConfig = false;
+      if (!ok) {
+        _dssRatioOption = prevOption;
+      } else if (res['congThuc'] != null) {
+        _dssFormulaText = res['congThuc'].toString();
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res['message']?.toString() ??
+              (ok ? 'Đã lưu tỷ trọng DSS xuống SQL Server.' : 'Lưu tỷ trọng DSS thất bại.'),
+        ),
+        backgroundColor: ok ? AppTheme.success : AppTheme.danger,
+        duration: const Duration(seconds: 3),
+      ),
+    );
   }
 
   @override
@@ -62,16 +127,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  bool get _isExecutive =>
-      widget.isExecutive ||
-      widget.user?.idVaiTro == 1 ||
-      widget.user?.idVaiTro == 2 ||
-      widget.user?.tenDangNhap.toLowerCase() == 'bgd' ||
-      widget.user?.tenDangNhap.toLowerCase() == 'admin';
+  bool get _isAdmin {
+    final uname = widget.user?.tenDangNhap.toLowerCase();
+    return widget.user?.idVaiTro == 1 || uname == 'admin';
+  }
 
-  bool get _isManager =>
-      widget.user?.idVaiTro == 3 ||
-      widget.user?.tenDangNhap.toLowerCase().contains('tp') == true;
+  bool get _isGiamDoc {
+    if (_isAdmin || widget.user == null) return false;
+    final uname = widget.user!.tenDangNhap.toLowerCase();
+    return widget.isExecutive ||
+        widget.user!.idVaiTro == 2 ||
+        uname == 'bgd' ||
+        uname == 'giamdoc';
+  }
+
+  bool get _isManager {
+    if (_isAdmin || _isGiamDoc || widget.user == null) return false;
+    final uname = widget.user!.tenDangNhap.toLowerCase();
+    return widget.user!.idVaiTro == 3 || uname == 'truongphong';
+  }
 
   String _getDeptName(int? id) {
     switch (id) {
@@ -81,19 +155,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return 'Khối Kinh Doanh & Tiếp Thị';
       case 3:
         return 'Khối Nhân Sự & Hành Chính';
+      case 4:
+        return 'Khối Kế Toán & Tài Chính';
+      case 5:
+        return 'Khối Vận Hành';
       default:
-        return 'Khối Kỹ Thuật';
+        return _isAdmin
+            ? 'Quản trị hệ thống'
+            : (_isGiamDoc ? 'Ban Giám Đốc điều hành' : 'Khối Kỹ Thuật');
     }
   }
 
   String _getRoleTitle() {
-    if (_isExecutive) return 'Ban Giám Đốc (BOD)';
+    if (_isAdmin) return 'Quản Trị & Nhân Sự (Admin)';
+    if (_isGiamDoc) return 'Ban Giám Đốc (BOD)';
     if (_isManager) return 'Trưởng Phòng Bộ Phận';
     return 'Nhân Viên Chính Thức';
   }
 
   Color _getRoleColor() {
-    if (_isExecutive) return Colors.amber.shade700;
+    if (_isAdmin) return const Color(0xFF1E3A8A);
+    if (_isGiamDoc) return Colors.amber.shade700;
     if (_isManager) return AppTheme.secondary;
     return AppTheme.primary;
   }
@@ -140,11 +222,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  void _setPreset(String preset) {
-    _urlController.text = preset;
-    _saveUrl();
-  }
-
   // =========================================================================
   // HỘP THOẠI ĐỔI MẬT KHẨU
   // =========================================================================
@@ -153,9 +230,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final newPassController = TextEditingController();
     final confirmPassController = TextEditingController();
 
+    bool saving = false;
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         title: const Row(
           children: [
@@ -181,7 +260,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 controller: newPassController,
                 obscureText: true,
                 decoration: const InputDecoration(
-                  labelText: 'Mật khẩu mới',
+                  labelText: 'Mật khẩu mới (tối thiểu 6 ký tự)',
                   prefixIcon: Icon(Icons.lock_outline_rounded, size: 20),
                 ),
               ),
@@ -199,42 +278,65 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx),
+            onPressed: saving ? null : () => Navigator.pop(ctx),
             child: const Text('Hủy'),
           ),
           ElevatedButton(
-            onPressed: () {
-              final newP = newPassController.text.trim();
-              final confP = confirmPassController.text.trim();
-              if (newP.isEmpty || confP.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('⚠️ Nhập đủ mật khẩu mới.'),
-                    backgroundColor: AppTheme.warning,
-                  ),
-                );
-                return;
-              }
-              if (newP != confP) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('⚠️ Mật khẩu xác nhận không khớp.'),
-                    backgroundColor: AppTheme.danger,
-                  ),
-                );
-                return;
-              }
-              Navigator.pop(ctx);
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('✅ Đổi mật khẩu thành công.'),
-                  backgroundColor: AppTheme.success,
-                ),
-              );
-            },
-            child: const Text('Cập nhật'),
+            onPressed: saving
+                ? null
+                : () async {
+                    final oldP = oldPassController.text.trim();
+                    final newP = newPassController.text.trim();
+                    final confP = confirmPassController.text.trim();
+                    if (oldP.isEmpty || newP.isEmpty || confP.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Nhập đủ mật khẩu hiện tại và mật khẩu mới.'),
+                          backgroundColor: AppTheme.warning,
+                        ),
+                      );
+                      return;
+                    }
+                    if (newP.length < 6) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Mật khẩu mới phải có ít nhất 6 ký tự.'),
+                          backgroundColor: AppTheme.warning,
+                        ),
+                      );
+                      return;
+                    }
+                    if (newP != confP) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Mật khẩu xác nhận không khớp.'),
+                          backgroundColor: AppTheme.danger,
+                        ),
+                      );
+                      return;
+                    }
+                    setLocal(() => saving = true);
+                    final res = await _api.changePassword(
+                      currentPassword: oldP,
+                      newPassword: newP,
+                    );
+                    if (!ctx.mounted) return;
+                    setLocal(() => saving = false);
+                    final ok = res['success'] == true;
+                    if (ok) Navigator.pop(ctx);
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(res['message']?.toString() ?? ''),
+                          backgroundColor: ok ? AppTheme.success : AppTheme.danger,
+                        ),
+                      );
+                    }
+                  },
+            child: Text(saving ? 'Đang lưu...' : 'Cập nhật'),
           ),
         ],
+      ),
       ),
     );
   }
@@ -259,40 +361,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
         ),
-        content: const SingleChildScrollView(
+        content: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
+              const Text(
                 'Công thức tổng hợp DSS:',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppTheme.primary),
               ),
-              SizedBox(height: 4),
+              const SizedBox(height: 4),
               Text(
-                'Điểm Tổng = (60% × Điểm KPI Định Lượng) + (40% × Năng Lực ASK)',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                _dssFormulaText,
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
               ),
-              Divider(height: 16),
-              Text(
-                '1. Khối KPI Định Lượng (Trọng số 60%):',
+              const Divider(height: 16),
+              const Text(
+                '1. Khối KPI Định Lượng (Thang 1.0 - 5.0):',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
               ),
-              SizedBox(height: 4),
-              Text(
+              const SizedBox(height: 4),
+              const Text(
                 '• Tiến độ bàn giao Sprint / Task đúng hạn.\n'
                 '• Chất lượng bàn giao & tỷ lệ phát sinh lỗi.\n'
                 '• Sáng kiến cải tiến quy trình công việc.\n'
-                '• Điểm chuyên cần tự động từ máy chấm công IoT (Khóa cứng 5.0⭐).',
+                '• Điểm chuyên cần tự động từ máy chấm công (Khóa cứng read-only).',
                 style: TextStyle(fontSize: 12, color: AppTheme.textSecondary, height: 1.4),
               ),
-              SizedBox(height: 10),
-              Text(
-                '2. Khối Năng Lực ASK (Trọng số 40%):',
+              const SizedBox(height: 10),
+              const Text(
+                '2. Khối Năng Lực ASK (Thang 1.0 - 5.0):',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
               ),
-              SizedBox(height: 4),
-              Text(
+              const SizedBox(height: 4),
+              const Text(
                 '• K (Knowledge - Kiến thức): Am hiểu quy trình nghiệp vụ.\n'
                 '• S (Skill - Kỹ năng): Tay nghề chuyên môn & giải quyết bài toán khó.\n'
                 '• A (Attitude - Thái độ): Tính kỷ luật, tinh thần làm việc nhóm và chủ động.',
@@ -335,7 +437,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             SizedBox(width: 8),
             Expanded(
               child: Text(
-                'Quy Chuẩn Chấm Công IoT',
+                'Quy định máy chấm công',
                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
               ),
             ),
@@ -352,9 +454,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               SizedBox(height: 4),
               Text(
-                '• Check-in ca sáng: Trước 08:30 (Đúng giờ). Sau 08:30 tính đi muộn.\n'
+                '• Check-in ca sáng: Trước 08:00 (Đúng giờ). Sau 08:00 tính đi muộn.\n'
                 '• Check-out ca chiều: Sau 17:30.\n'
-                '• Dung sai trễ cho phép: 10 phút (từ 08:30 đến 08:40).',
+                '• Dữ liệu giờ vào/ra được đối chiếu theo mốc 08:00 từ máy chủ.',
                 style: TextStyle(fontSize: 12, color: AppTheme.textSecondary, height: 1.4),
               ),
               Divider(height: 16),
@@ -377,7 +479,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               SizedBox(height: 4),
               Text(
-                'Dữ liệu từ trạm IoT ESP32 được mã hóa và đồng bộ tự động vào phiếu KPI. Cột điểm chuyên cần được khóa cứng chống chỉnh sửa thủ công để đảm bảo tính khách quan.',
+                'Dữ liệu từ máy chấm công được đồng bộ tự động vào phiếu KPI. Cột điểm chuyên cần được khóa cứng chống chỉnh sửa thủ công để đảm bảo tính khách quan.',
                 style: TextStyle(fontSize: 12, color: AppTheme.textSecondary, height: 1.4),
               ),
             ],
@@ -462,27 +564,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
           const SizedBox(height: 16),
 
-          // 2. Nhóm Bảo Mật & Tài Khoản (Dành cho tất cả vai trò)
-          _buildSecuritySection(),
+          // 2. Nhóm Bảo Mật & Tài Khoản (ẩn khi chưa đăng nhập hoặc tài khoản tổng hợp 888/999)
+          if (widget.user != null && widget.user!.idNhanVien != 999 && widget.user!.idNhanVien != 888) ...[
+            _buildSecuritySection(),
+            const SizedBox(height: 16),
+          ],
 
-          const SizedBox(height: 16),
-
-          // 3. Nhóm Tùy Chọn Thông Báo (Tùy biến theo vai trò: Nhân viên, Quản lý, BOD)
-          _buildNotificationSection(),
-
-          const SizedBox(height: 16),
-
-          // 4. Nhóm Quy Chế & Trợ Giúp (Dành cho tất cả nhân sự)
+          // 3. Nhóm Quy Chế & Trợ Giúp (Dành cho tất cả nhân sự)
           _buildPolicyAndHelpSection(),
 
           // 5. CẤU HÌNH THAM SỐ CHIẾN LƯỢC DSS (CHỈ DÀNH CHO BAN GIÁM ĐỐC)
-          if (_isExecutive) ...[
+          if (_isGiamDoc) ...[
             const SizedBox(height: 16),
             _buildExecutiveDssConfigSection(),
           ],
 
-          // 6. CẤU HÌNH HẠ TẦNG KỸ THUẬT (CHỈ DÀNH CHO BOD / ADMIN / TRƯỚC ĐĂNG NHẬP)
-          if (_isExecutive || widget.user == null || widget.user?.tenDangNhap.toLowerCase() == 'admin') ...[
+          // Cấu hình địa chỉ máy chủ (chỉ hiện khi mở từ màn hình lỗi kết nối trước đăng nhập)
+          if (widget.user == null) ...[
             const SizedBox(height: 16),
             _buildTechnicalBackendSection(),
           ],
@@ -508,16 +606,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // 1. THẺ HỒ SƠ NGƯỜI DÙNG (PROFILE HEADER)
   // =========================================================================
   Widget _buildUserProfileCard() {
-    final u = widget.user!;
+    final u = _latestProfile ?? widget.user!;
     final roleColor = _getRoleColor();
 
-    return Container(
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: () => showEmployeeProfileDetailSheet(
+        context,
+        u,
+        roleTitle: _getRoleTitle(),
+        iotSync: _iotSync,
+        onEditContact: (u.idNhanVien == 999 || u.idNhanVien == 888)
+            ? null
+            : () => showEditContactDialog(
+                  context,
+                  u,
+                  roleTitle: _getRoleTitle(),
+                  onSaved: _loadProfileDetail,
+                ),
+      ),
+      child: Container(
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
         gradient: LinearGradient(
-          colors: _isExecutive
+          colors: _isGiamDoc
               ? [const Color(0xFF0F172A), Colors.amber.shade900]
-              : [AppTheme.primary, const Color(0xFF1E40AF)],
+              : (_isAdmin
+                  ? [const Color(0xFF0F172A), const Color(0xFF1E3A8A)]
+                  : [AppTheme.primary, const Color(0xFF1E40AF)]),
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
@@ -630,11 +746,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   'Thâm niên: ${u.namTaiCongTy} năm',
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
+                const SizedBox(width: 6),
+                const Icon(Icons.chevron_right_rounded, color: Colors.white70, size: 16),
               ],
             ),
           ),
         ],
       ),
+    ),
     );
   }
 
@@ -694,175 +813,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
             const SizedBox(height: 8),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.password_rounded, color: AppTheme.textSecondary),
-              title: const Text('Đổi mật khẩu tài khoản', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Nên cập nhật định kỳ 90 ngày', style: TextStyle(fontSize: 11)),
-              trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: AppTheme.textMuted),
-              onTap: _showChangePasswordDialog,
-            ),
-            const Divider(height: 1),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.fingerprint_rounded, color: AppTheme.textSecondary),
-              title: const Text('Đăng nhập sinh trắc học', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Xác thực vân tay / Face ID khi mở app', style: TextStyle(fontSize: 11)),
-              value: _biometricAuth,
-              onChanged: (val) {
-                setState(() => _biometricAuth = val);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(val ? '✅ Đã kích hoạt đăng nhập sinh trắc học' : 'ℹ️ Đã tắt đăng nhập sinh trắc học'),
-                    duration: const Duration(seconds: 1),
-                  ),
-                );
-              },
-            ),
-            const Divider(height: 1),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.lock_clock_rounded, color: AppTheme.textSecondary),
-              title: const Text('Tự động ghi nhớ phiên đăng nhập', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Duy trì đăng nhập an toàn trong 30 ngày', style: TextStyle(fontSize: 11)),
-              value: _rememberAccount,
-              onChanged: (val) => setState(() => _rememberAccount = val),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  // =========================================================================
-  // 3. NHÓM TÙY CHỌN THÔNG BÁO (PHÂN QUYỀN RBAC)
-  // =========================================================================
-  Widget _buildNotificationSection() {
-    return Card(
-      elevation: 1.5,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                const Row(
-                  children: [
-                    Icon(Icons.notifications_active_outlined, color: AppTheme.primary, size: 20),
-                    SizedBox(width: 8),
-                    Text(
-                      'Tùy Chọn Thông Báo (Push)',
-                      style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
-                    ),
-                  ],
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: AppTheme.primary.withValues(alpha: 0.1),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    _getRoleTitle(),
-                    style: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: AppTheme.primary),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            const Text(
-              'Cấu hình thông báo gửi về thiết bị phù hợp với trách nhiệm công việc của bạn.',
-              style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
-            ),
-            const SizedBox(height: 8),
-
-            // Thông báo cá nhân
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.event_note_rounded, color: AppTheme.textSecondary),
-              title: const Text('Hạn chót tự đánh giá KPI', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Nhắc nhở nộp phiếu trước khi hết hạn kỳ đánh giá', style: TextStyle(fontSize: 11)),
-              value: _notifyKpiDeadline,
-              onChanged: (val) => setState(() => _notifyKpiDeadline = val),
-            ),
-            const Divider(height: 1),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.assignment_turned_in_rounded, color: AppTheme.textSecondary),
-              title: const Text('Kết quả duyệt & Báo cáo DSS', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Thông báo ngay khi Quản lý duyệt và có vị trí 9-Box', style: TextStyle(fontSize: 11)),
-              value: _notifyDssResult,
-              onChanged: (val) => setState(() => _notifyDssResult = val),
-            ),
-            const Divider(height: 1),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              secondary: const Icon(Icons.access_time_filled_rounded, color: AppTheme.textSecondary),
-              title: const Text('Nhắc nhở chấm công IoT', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Nhắc check-in trước 08:30 sáng và check-out chiều', style: TextStyle(fontSize: 11)),
-              value: _notifyIotAttendance,
-              onChanged: (val) => setState(() => _notifyIotAttendance = val),
-            ),
-
-            // DÀNH CHO TRƯỞNG PHÒNG VÀ BAN GIÁM ĐỐC
-            if (_isManager || _isExecutive) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: AppTheme.secondary.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: const Text(
-                  '👔 THÔNG BÁO QUẢN LÝ PHÒNG BAN',
-                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: AppTheme.secondary),
-                ),
-              ),
-              const SizedBox(height: 6),
-              SwitchListTile(
+            if (widget.user != null && widget.user!.idNhanVien != 999 && widget.user!.idNhanVien != 888) ...[
+              ListTile(
                 contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.pending_actions_rounded, color: AppTheme.secondary),
-                title: const Text('Phiếu cấp dưới chờ duyệt', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                subtitle: const Text('Thông báo khi có nhân sự vừa nộp tự đánh giá', style: TextStyle(fontSize: 11)),
-                value: _notifySubordinateSubmit,
-                onChanged: (val) => setState(() => _notifySubordinateSubmit = val),
+                leading: const Icon(Icons.contact_mail_outlined, color: AppTheme.textSecondary),
+                title: const Text('Cập nhật thông tin liên hệ', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                subtitle: const Text('SĐT, email, hôn nhân, khoảng cách (khóa trường tổ chức)', style: TextStyle(fontSize: 11)),
+                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: AppTheme.textMuted),
+                onTap: () => showEditContactDialog(
+                  context,
+                  _latestProfile ?? widget.user!,
+                  roleTitle: _getRoleTitle(),
+                  onSaved: _loadProfileDetail,
+                ),
               ),
               const Divider(height: 1),
-              SwitchListTile(
+              ListTile(
                 contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.warning_amber_rounded, color: AppTheme.secondary),
-                title: const Text('Cảnh báo kỷ luật chuyên cần đội ngũ', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                subtitle: const Text('Cảnh báo khi nhân sự đi muộn hoặc vắng mặt nhiều ngày', style: TextStyle(fontSize: 11)),
-                value: _notifyTeamAttendanceAlert,
-                onChanged: (val) => setState(() => _notifyTeamAttendanceAlert = val),
-              ),
-            ],
-
-            // DÀNH RIÊNG CHO BAN GIÁM ĐỐC (BOD)
-            if (_isExecutive) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.amber.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: const Text(
-                  '👑 THÔNG BÁO CHIẾN LƯỢC BAN GIÁM ĐỐC',
-                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: Colors.amber),
-                ),
-              ),
-              const SizedBox(height: 6),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.psychology_rounded, color: Colors.amber),
-                title: const Text('Cảnh báo AI: Rủi ro nghỉ việc & Lệch điểm', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                subtitle: const Text('Thông báo tức thời khi phát hiện nguy cơ nhân tài rời bỏ hoặc trù dập', style: TextStyle(fontSize: 11)),
-                value: _notifyAiRiskAnomaly,
-                onChanged: (val) => setState(() => _notifyAiRiskAnomaly = val),
+                leading: const Icon(Icons.password_rounded, color: AppTheme.textSecondary),
+                title: const Text('Đổi mật khẩu tài khoản', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                subtitle: const Text('Lưu trực tiếp SQL Server (đồng bộ Web & App)', style: TextStyle(fontSize: 11)),
+                trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: AppTheme.textMuted),
+                onTap: _showChangePasswordDialog,
               ),
             ],
           ],
@@ -872,7 +844,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   // =========================================================================
-  // 4. NHÓM QUY CHẾ DOANH NGHIỆP & HỖ TRỢ
+  // 3. NHÓM QUY CHẾ DOANH NGHIỆP & HỖ TRỢ
   // =========================================================================
   Widget _buildPolicyAndHelpSection() {
     return Card(
@@ -906,8 +878,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.punch_clock_rounded, color: AppTheme.textSecondary),
-              title: const Text('Quy chuẩn chấm công IoT & Kỷ luật', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-              subtitle: const Text('Khung giờ 08:30, mức phạt đi muộn và khóa điểm', style: TextStyle(fontSize: 11)),
+              title: const Text('Quy định máy chấm công & kỷ luật', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              subtitle: const Text('Khung giờ 08:00, mức phạt đi muộn và khóa điểm', style: TextStyle(fontSize: 11)),
               trailing: const Icon(Icons.arrow_forward_ios_rounded, size: 14, color: AppTheme.textMuted),
               onTap: _showIotRegulationsDialog,
             ),
@@ -971,9 +943,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const SizedBox(height: 14),
 
-            const Text(
-              'Tỷ trọng điểm DSS:',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  'Tỷ trọng điểm DSS (lưu SQL Server):',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+                if (_isLoadingDssConfig || _isSavingDssConfig)
+                  const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Đang áp dụng: $_dssFormulaText',
+              style: const TextStyle(fontSize: 11, color: AppTheme.primary, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: 8),
 
@@ -984,38 +972,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ChoiceChip(
                   label: const Text('60% KPI + 40% ASK (Chuẩn)'),
                   selected: _dssRatioOption == 0,
-                  onSelected: (val) {
-                    if (val) {
-                      setState(() => _dssRatioOption = 0);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('✅ Đã chọn Tỷ trọng: 60% KPI Định lượng + 40% Năng lực ASK')),
-                      );
-                    }
-                  },
+                  onSelected: _isSavingDssConfig
+                      ? null
+                      : (val) {
+                          if (val) _updateDssRatio(0, 0.60, 0.40);
+                        },
                 ),
                 ChoiceChip(
                   label: const Text('70% KPI + 30% ASK (Ưu tiên kết quả)'),
                   selected: _dssRatioOption == 1,
-                  onSelected: (val) {
-                    if (val) {
-                      setState(() => _dssRatioOption = 1);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('✅ Đã chọn Tỷ trọng: 70% KPI Định lượng + 30% Năng lực ASK')),
-                      );
-                    }
-                  },
+                  onSelected: _isSavingDssConfig
+                      ? null
+                      : (val) {
+                          if (val) _updateDssRatio(1, 0.70, 0.30);
+                        },
                 ),
                 ChoiceChip(
                   label: const Text('50% KPI + 50% ASK (Cân bằng)'),
                   selected: _dssRatioOption == 2,
-                  onSelected: (val) {
-                    if (val) {
-                      setState(() => _dssRatioOption = 2);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('✅ Đã chọn Tỷ trọng: 50% KPI Định lượng + 50% Năng lực ASK')),
-                      );
-                    }
-                  },
+                  onSelected: _isSavingDssConfig
+                      ? null
+                      : (val) {
+                          if (val) _updateDssRatio(2, 0.50, 0.50);
+                        },
                 ),
               ],
             ),
@@ -1025,24 +1004,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 12),
 
             const Text(
-              'Ngưỡng phân loại Ma trận 9-Box toàn công ty:',
+              'Ngưỡng 2 trục KPI × ASK Ma trận 9-Box (thang 1.0 – 5.0):',
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
             Row(
               children: [
                 Expanded(
-                  child: _thresholdBox('🌟 Ngôi Sao', '≥ 4.5 ⭐', Colors.green),
+                  child: _thresholdBox('🌟 Cao', '≥ 4.0 ⭐', AppTheme.success),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: _thresholdBox('💼 Trụ Cột', '≥ 3.5 ⭐', Colors.blue),
+                  child: _thresholdBox('💼 Trung bình', '3.0 – <4.0', AppTheme.info),
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: _thresholdBox('⚠️ Cần Cải Thiện', '< 2.5 ⭐', Colors.orange),
+                  child: _thresholdBox('⚠️ Thấp', '< 3.0 ⭐', AppTheme.warning),
                 ),
               ],
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Star: KPI ≥ 4.0 & ASK ≥ 4.0 • Core: ≥ 3.0 & ≥ 3.0 • Risk: < 3.0 & < 3.0 (đồng bộ SQL Server / DssService).',
+              style: TextStyle(fontSize: 10.5, color: AppTheme.textMuted),
             ),
           ],
         ),
@@ -1069,7 +1053,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   // =========================================================================
-  // 6. CẤU HÌNH HẠ TẦNG KỸ THUẬT (CHỈ BOD / ADMIN / DEMO)
+  // CẤU HÌNH KẾT NỐI MÁY CHỦ (CHỈ HIỆN KHI LỖI KẾT NỐI TRƯỚC ĐĂNG NHẬP)
   // =========================================================================
   Widget _buildTechnicalBackendSection() {
     return Card(
@@ -1096,11 +1080,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        'Cấu Hình Hạ Tầng Kỹ Thuật',
+                        'Cấu Hình Kết Nối Máy Chủ',
                         style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14),
                       ),
                       Text(
-                        'Dành cho Quản Trị Viên & Báo Cáo Hội Đồng',
+                        'Nhập địa chỉ máy chủ khi không thể kết nối tự động',
                         style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
                       ),
                     ],
@@ -1113,39 +1097,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             TextField(
               controller: _urlController,
               decoration: const InputDecoration(
-                labelText: 'Địa chỉ Backend Spring Boot',
-                hintText: 'http://10.0.2.2:8089',
+                labelText: 'Địa chỉ máy chủ',
+                hintText: 'https://...',
                 prefixIcon: Icon(Icons.link_rounded),
               ),
-            ),
-            const SizedBox(height: 10),
-
-            const Text(
-              'Gợi ý cấu hình nhanh theo môi trường chạy:',
-              style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
-            ),
-            const SizedBox(height: 6),
-
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                ActionChip(
-                  avatar: const Icon(Icons.phone_android_rounded, size: 14),
-                  label: const Text('Android Emulator (10.0.2.2)'),
-                  onPressed: () => _setPreset('http://10.0.2.2:8089'),
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.computer_rounded, size: 14),
-                  label: const Text('Localhost (Web / Desktop)'),
-                  onPressed: () => _setPreset('http://localhost:8089'),
-                ),
-                ActionChip(
-                  avatar: const Icon(Icons.wifi_rounded, size: 14),
-                  label: const Text('Máy Thật Wifi (192.168.1.x)'),
-                  onPressed: () => _setPreset('http://192.168.1.100:8089'),
-                ),
-              ],
             ),
             const SizedBox(height: 14),
 
@@ -1207,42 +1162,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
             ],
-
-            const SizedBox(height: 14),
-            const Divider(height: 1),
-            const SizedBox(height: 12),
-
-            // Kiến trúc 4 tầng phục vụ giảng viên hỏi đồ án
-            const Text(
-              'Kiến trúc 4 tầng phục vụ Hội đồng bảo vệ:',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 6),
-            _archRow('Client Nền Tảng:', 'Flutter 3.x • Material 3'),
-            _archRow('Core Backend:', 'Spring Boot 3.x (Cổng 8089)'),
-            _archRow('AI Microservice:', 'Python FastAPI (Cổng 8000)'),
-            _archRow('Cơ Sở Dữ Liệu:', 'Microsoft SQL Server (Cổng 1433)'),
-            _archRow('Trạm Chấm Công:', 'Mô phỏng ESP32 IoT (Wokwi)'),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _archRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 120,
-            child: Text(label, style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary)),
-          ),
-          Expanded(
-            child: Text(value, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppTheme.textPrimary)),
-          ),
-        ],
       ),
     );
   }
@@ -1276,8 +1197,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     actions: [
                       TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Hủy')),
                       ElevatedButton(
-                        onPressed: () {
+                        onPressed: () async {
                           Navigator.pop(ctx);
+                          await _api.logout();
                           widget.onLogout?.call();
                         },
                         style: ElevatedButton.styleFrom(backgroundColor: AppTheme.danger),
